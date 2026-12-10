@@ -380,19 +380,20 @@ def test_multi_rule_combination_and_empty_ruleset():
     dec, reasons, matched, freeze, facts = evaluate_ruleset(empty_rs, ev, now, 10000, set(), [])
     assert (dec, reasons, matched, freeze, facts) == ("APPROVE", ["NONE"], [], False, {})
 
-    # Same priority -> id ascending order ("R-1" before "R-2")
+    # Same priority -> id ascending order ("R-1" before "R-2"); winning decision is DECLINE so only DECLINE reasons keep
     rules = [
+        CompiledRule("R-4", priority=3, enabled=True, when={"fact": "event.amount", "op": "gte", "value": 1000}, decision="DECLINE", reason="DORMANT_REACTIVATION", freeze=False, stop=False),
         CompiledRule("R-3", priority=2, enabled=True, when={"fact": "event.amount", "op": "gte", "value": 1000}, decision="DECLINE", reason="ACCOUNT_TAKEOVER", freeze=True, stop=False),
         CompiledRule("R-2", priority=1, enabled=True, when={"fact": "event.amount", "op": "gte", "value": 1000}, decision="HOLD", reason="MULE_ACTIVITY", freeze=False, stop=False),
         CompiledRule("R-1", priority=1, enabled=True, when={"fact": "event.amount", "op": "gte", "value": 1000}, decision="APPROVE", reason="NONE", freeze=False, stop=False),
-        CompiledRule("R-2B", priority=1, enabled=True, when={"fact": "event.amount", "op": "gte", "value": 1000}, decision="HOLD", reason="MULE_ACTIVITY", freeze=False, stop=False),
+        CompiledRule("R-3B", priority=2, enabled=True, when={"fact": "event.amount", "op": "gte", "value": 1000}, decision="DECLINE", reason="ACCOUNT_TAKEOVER", freeze=False, stop=False),
     ]
     rs = build_compiled_ruleset("1", "APPROVE", "NONE", rules)
     dec, reasons, matched, freeze, _ = evaluate_ruleset(rs, ev, now, 10000, set(), [])
     assert dec == "DECLINE"
-    assert matched == ["R-1", "R-2", "R-2B", "R-3"]
-    # NONE skipped, MULE_ACTIVITY deduplicated, ACCOUNT_TAKEOVER preserved in match order
-    assert reasons == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]
+    assert matched == ["R-1", "R-2", "R-3", "R-3B", "R-4"]
+    # Lower-severity HOLD reason excluded; only winning DECLINE reasons preserved deduplicated in match order
+    assert reasons == ["ACCOUNT_TAKEOVER", "DORMANT_REACTIVATION"]
     assert freeze is True
 
 

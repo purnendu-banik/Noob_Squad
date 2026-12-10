@@ -114,7 +114,8 @@ def test_rule_engine_strict_types_missing_and_unicode():
     dec, reasons, matched, freeze, facts = evaluate_ruleset(rs, ev, ts, 50000, set(), [])
     assert dec == "DECLINE"
     assert matched == ["R-NOT-MISSING", "R-MEMO"]
-    assert reasons == ["MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM"]
+    # Organizer clarification #2: reason_codes comes ONLY from matched rules with the winning decision
+    assert reasons == ["SOCIAL_ENGINEERING_SCAM"]
     assert freeze is True
     # Disabled rule's fact (f.card_30m) MUST NOT be echoed! event.* MUST NOT be echoed!
     assert facts == {"counterparty.is_new": True}

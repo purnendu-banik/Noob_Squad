@@ -75,9 +75,11 @@ async def test_health_and_night_0_exact_replay():
             assert resp.status_code == d["status"]
             _assert_response_matches(resp.json(), d["body"], d["event"]["seq"])
 
-        # Idempotency check: re-send seq=6 (must return EXACT first response!)
+        # Idempotency check: re-send seq=6 with a new received_at (must return EXACT first response!)
         d6 = deliveries[5]
-        r6_dup = await client.post("/decide", json=d6["event"])
+        d6_retry = dict(d6["event"])
+        d6_retry["received_at"] = "2026-12-10T23:59:59+06:00"
+        r6_dup = await client.post("/decide", json=d6_retry)
         assert r6_dup.status_code == 200
         _assert_response_matches(r6_dup.json(), d6["body"], 6)
 

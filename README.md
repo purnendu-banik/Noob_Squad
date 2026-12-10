@@ -1,6 +1,6 @@
 # Byte City AI Hackathon — Mission 01: Night Watch API
 
-- **Team Name:** Noob_Squad
+- **Team Name:** Noobs_Squad
 - **Team Members:** Purnendu, Abshary, Rubayet, Rudrojit
 - **Live Public Base URL:** `https://noob-squad.onrender.com`
 - **Health Endpoint:** `GET https://noob-squad.onrender.com/health` (`HTTP 200`, `{"status": "ok"}`)

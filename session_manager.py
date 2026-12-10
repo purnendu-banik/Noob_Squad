@@ -16,7 +16,9 @@ from validator import ValidationError, validate_event
 
 
 def canonical_json(payload: dict) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    # Duplicate deliveries share session_id, seq, and payload, while received_at may differ.
+    normalized = {k: v for k, v in payload.items() if k != "received_at"}
+    return json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def plain_ack() -> dict:

@@ -217,7 +217,7 @@ def evaluate_ruleset(
 
     reasons: list[str] = []
     for r in matched:
-        if r.reason != "NONE" and r.reason not in reasons:
+        if r.decision == best_decision and r.reason != "NONE" and r.reason not in reasons:
             reasons.append(r.reason)
     if not reasons:
         reasons = ["NONE"]
