@@ -289,3 +289,80 @@ async def test_rush_hour_concurrency_30_requests_no_double_spend():
         )
         assert approved == 10
         assert insufficient == 20
+
+
+@pytest.mark.anyio
+async def test_audit_fixes_multigap_ooo_seq1_and_cache_poisoning():
+    """Verify: (1) SESSION_START seq!=1 -> 400, (2) 2nd OOO gap gets full gap_timeout_ms, (3) deterministic fallback never poisons _TEXT_CACHE."""
+    from rule_compiler import CompilationError, _TEXT_CACHE, _compile_rule_deterministic
+
+    # 1. Deterministic fallback rejects unsupported negation & strips quoted "decline"
+    with pytest.raises(CompilationError):
+        _compile_rule_deterministic("R-NEG", 'If it is not the case that amount is 100 or more, approve it with no fraud reason, and keep checking the rest.')
+
+    # 2. Night 0 R-2 (R-ATO-02) deterministic fallback must NOT duplicate f.out_count_10m outside `any`
+    r2_fb = _compile_rule_deterministic(
+        "R-ATO-02",
+        "Decline it as an account takeover and freeze the account when three things come together: "
+        "the customer's latest SIM swap was 60 minutes ago or less, it's a transfer to a payee this customer has never paid before, "
+        "and either the amount is at least 50000 Taka or this account already made at least 1 outgoing payment "
+        "(a transfer, MFS cash-out, card payment or bill payment) in the 10 minutes before this one. Once that matches, don't check any further rules.",
+    )
+    top_all = r2_fb["when"]["all"]
+    assert all(c.get("fact") != "f.out_count_10m" for c in top_all), f"Leaked out_count_10m to top-level all: {top_all}"
+    assert any("any" in c for c in top_all)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 3. Root GET / returns 200
+        r_root = await client.get("/")
+        assert r_root.status_code == 200 and r_root.json()["status"] == "ok"
+
+        # 4. SESSION_START with seq != 1 -> 400 INVALID_FIELD
+        bad_start = _start_payload(
+            "S-BAD-SEQ",
+            [{"account_id": "A-1", "customer_id": "C-1", "balance": 1000}],
+            {"version": "R1", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []},
+        )
+        bad_start["seq"] = 2
+        r_bad = await client.post("/decide", json=bad_start)
+        assert r_bad.status_code == 400 and r_bad.json() == {"error": "INVALID_FIELD"}
+
+        # 5. Multi-gap OOO: gap_timeout_ms=250. Drop seq=2, delay seq=4 by 320ms while seq=3 & seq=5 arrive at t=0.
+        # Because seq=4 gets its OWN fresh 250ms timeout AFTER seq=3 runs at t=250ms (deadline t=500ms),
+        # seq=4 arriving at t=320ms MUST succeed (200 ACK), NOT 409 STALE_SEQ!
+        sid = "S-MULTIGAP"
+        r1 = await client.post(
+            "/decide",
+            json=_start_payload(
+                sid,
+                [{"account_id": "A-1", "customer_id": "C-1", "balance": 5000}],
+                {"version": "R1", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []},
+                gap_ms=250,
+            ),
+        )
+        assert r1.status_code == 200
+
+        def _ev(s: int):
+            return {
+                "session_id": sid,
+                "seq": s,
+                "type": "SIM_SWAP",
+                "ts": f"2026-12-10T22:0{s}:00+06:00",
+                "received_at": f"2026-12-10T22:0{s}:00+06:00",
+                "customer": _cust("C-1"),
+            }
+
+        async def send_seq4_later():
+            await asyncio.sleep(0.32)
+            return await client.post("/decide", json=_ev(4))
+
+        r3, r5, r4 = await asyncio.gather(
+            client.post("/decide", json=_ev(3)),
+            client.post("/decide", json=_ev(5)),
+            send_seq4_later(),
+        )
+        assert r3.status_code == 200
+        assert r4.status_code == 200, f"Multi-gap bug! seq=4 got {r4.status_code} {r4.text}"
+        assert r5.status_code == 200
+

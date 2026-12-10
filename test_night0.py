@@ -12,7 +12,11 @@ import pytest
 from main import app, manager
 
 
-NIGHT_0_PATH = Path(__file__).resolve().parent.parent / "problem_set" / "Night_Watch_Night_0.json"
+_CANDIDATES = [
+    Path(__file__).resolve().parent / "Night_Watch_Night_0.json",
+    Path(__file__).resolve().parent.parent / "problem_set" / "Night_Watch_Night_0.json",
+]
+NIGHT_0_PATH = next((p for p in _CANDIDATES if p.exists()), _CANDIDATES[-1])
 
 
 def _assert_response_matches(actual: dict, expected: dict, seq: int) -> None:

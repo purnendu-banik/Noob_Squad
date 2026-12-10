@@ -52,6 +52,7 @@ class SessionState:
     processed: dict[int, tuple[str, int, dict]] = field(default_factory=dict)
     skipped_seqs: set[int] = field(default_factory=set)
     waiting_seqs: set[int] = field(default_factory=set)
+    gap_deadlines: dict[int, float] = field(default_factory=dict)
     in_flight: dict[int, tuple[str, asyncio.Future]] = field(default_factory=dict)
     history: list[tuple[dict, datetime]] = field(default_factory=list)
     events_by_seq: dict[int, dict] = field(default_factory=dict)
@@ -153,7 +154,10 @@ class SessionManager:
             if session_id in self._sessions:
                 other = self._sessions[session_id]
                 async with other.lock:
-                    stored_canon, stored_status, stored_body = other.processed[seq]
+                    stored = other.processed.get(seq)
+                    if stored is None:
+                        return 409, {"error": "STALE_SEQ"}
+                    stored_canon, stored_status, stored_body = stored
                     if stored_canon == canon:
                         return stored_status, stored_body
                     return 409, {"error": "PAYLOAD_MISMATCH"}
@@ -170,31 +174,20 @@ class SessionManager:
         canon: str,
         ts_dt: datetime,
     ) -> tuple[int, dict]:
-        # Pre-compile RULES_UPDATE outside the session lock so other events aren't stalled
-        precompiled_rules: Optional[CompiledRuleset] = None
-        rules_compile_failed = False
-        if ev_type == "RULES_UPDATE":
-            try:
-                precompiled_rules = await compile_ruleset(payload["rules"])
-            except CompilationError:
-                rules_compile_failed = True
-
         loop = asyncio.get_running_loop()
         my_future: Optional[asyncio.Future] = None
 
+        # Check duplicate / mismatch / stale / in-flight FIRST before wasting LLM compilation!
         async with session.cond:
-            # 1. Already processed -> idempotency or PAYLOAD_MISMATCH
             if seq in session.processed:
                 stored_canon, stored_status, stored_body = session.processed[seq]
                 if stored_canon == canon:
                     return stored_status, stored_body
                 return 409, {"error": "PAYLOAD_MISMATCH"}
 
-            # 2. Already skipped / stale
             if seq in session.skipped_seqs or seq < session.next_seq:
                 return 409, {"error": "STALE_SEQ"}
 
-            # 3. Duplicate currently in-flight waiting for its turn
             if seq in session.in_flight:
                 flight_canon, flight_fut = session.in_flight[seq]
                 if flight_canon != canon:
@@ -211,19 +204,34 @@ class SessionManager:
 
         assert my_future is not None
         try:
+            # Pre-compile RULES_UPDATE outside the session lock (only for genuinely new valid seq!)
+            precompiled_rules: Optional[CompiledRuleset] = None
+            rules_compile_failed = False
+            if ev_type == "RULES_UPDATE":
+                try:
+                    precompiled_rules = await compile_ruleset(payload["rules"])
+                except CompilationError:
+                    rules_compile_failed = True
+
             async with session.cond:
-                deadline = time.monotonic() + (session.gap_timeout_ms / 1000.0)
+                gap_sec = session.gap_timeout_ms / 1000.0
                 while seq > session.next_seq:
-                    remaining = deadline - time.monotonic()
+                    cur_gap = session.next_seq
+                    # If cur_gap is already in-flight (e.g., RULES_UPDATE compiling), never skip it!
+                    if cur_gap in session.in_flight:
+                        await session.cond.wait()
+                        continue
+                    # Per-gap deadline so a 2nd missing gap always gets its own full gap_timeout_ms!
+                    gap_deadline = session.gap_deadlines.setdefault(cur_gap, time.monotonic() + gap_sec)
+                    remaining = gap_deadline - time.monotonic()
                     if remaining <= 0:
-                        # Only the lowest waiting seq advances past a missing gap
                         min_waiting = min(session.waiting_seqs)
                         if seq == min_waiting:
                             for missing_s in range(session.next_seq, seq):
                                 session.skipped_seqs.add(missing_s)
+                                session.gap_deadlines.pop(missing_s, None)
                             session.next_seq = seq
                             break
-                        # Wait briefly for the lower seq to execute and notify
                         try:
                             await asyncio.wait_for(session.cond.wait(), timeout=0.05)
                         except asyncio.TimeoutError:
@@ -240,6 +248,7 @@ class SessionManager:
                 )
                 session.processed[seq] = (canon, status, body)
                 session.waiting_seqs.discard(seq)
+                session.gap_deadlines.pop(seq, None)
                 session.in_flight.pop(seq, None)
                 if seq == session.next_seq:
                     session.next_seq = seq + 1

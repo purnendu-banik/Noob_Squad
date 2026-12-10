@@ -173,6 +173,8 @@ def validate_event(payload: Any) -> tuple[str, int, str, datetime]:
     parse_ts(_require_key(payload, "received_at"))
 
     if ev_type == "SESSION_START":
+        if seq != 1:
+            raise ValidationError(400, "INVALID_FIELD")
         _validate_session_config(payload)
     elif ev_type == "SESSION_END":
         pass

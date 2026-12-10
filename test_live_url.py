@@ -21,7 +21,11 @@ def main() -> None:
         sys.exit(1)
 
     base = sys.argv[1].rstrip("/")
-    night0_path = Path(__file__).resolve().parent.parent / "problem_set" / "Night_Watch_Night_0.json"
+    candidates = [
+        Path(__file__).resolve().parent / "Night_Watch_Night_0.json",
+        Path(__file__).resolve().parent.parent / "problem_set" / "Night_Watch_Night_0.json",
+    ]
+    night0_path = next((p for p in candidates if p.exists()), candidates[-1])
     night0 = json.loads(night0_path.read_text(encoding="utf-8"))
     deliveries = night0["deliveries"]
 

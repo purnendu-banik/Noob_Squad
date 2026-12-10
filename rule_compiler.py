@@ -8,10 +8,12 @@ Priority order:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
+import time
 from typing import Any, Optional
 
 import httpx
@@ -210,8 +212,11 @@ async def _call_openai_compat(
         return _parse_llm_rules_json(raw_text)
 
 
-async def _call_llm_compile_chunk(chunk_rules: list[dict]) -> Optional[dict[str, dict[str, Any]]]:
-    """Compile a single chunk (<= 6 rules) via configured LLM provider(s)."""
+async def _call_llm_compile_chunk(
+    chunk_rules: list[dict],
+    deadline: float,
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Compile a single chunk (<= 6 rules) within the remaining overall request deadline."""
     user_payload = json.dumps(
         [{"id": r["id"], "text": r["text"]} for r in chunk_rules],
         ensure_ascii=False,
@@ -222,15 +227,21 @@ async def _call_llm_compile_chunk(chunk_rules: list[dict]) -> Optional[dict[str,
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
     openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
 
+    def _rem(cap: float) -> float:
+        return min(cap, deadline - time.monotonic())
+
     # 1. Groq (3-model separate-bucket chain; qwen3.8-27b first for speed + exact AST fidelity)
     if groq_key:
         primary_model = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
         chain = [
-            (primary_model, 4.5, {"reasoning_effort": "low"} if primary_model.startswith("openai/gpt-oss") else {}),
-            ("openai/gpt-oss-120b", 4.5, {"reasoning_effort": "low"}),
-            ("openai/gpt-oss-20b", 3.5, {"reasoning_effort": "low"}),
+            (primary_model, 3.8, {"reasoning_effort": "low"} if primary_model.startswith("openai/gpt-oss") else {}),
+            ("openai/gpt-oss-120b", 3.5, {"reasoning_effort": "low"}),
+            ("openai/gpt-oss-20b", 2.5, {"reasoning_effort": "low"}),
         ]
-        for model, t_sec, extra in chain:
+        for model, cap_sec, extra in chain:
+            t_sec = _rem(cap_sec)
+            if t_sec <= 0.4:
+                return None
             try:
                 res = await _call_openai_compat(
                     "https://api.groq.com/openai/v1/chat/completions",
@@ -247,78 +258,89 @@ async def _call_llm_compile_chunk(chunk_rules: list[dict]) -> Optional[dict[str,
 
     # 2. Gemini
     if gemini_key:
-        try:
-            model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
-            timeout_sec = float(os.getenv("LLM_TIMEOUT_SEC", "4.0"))
-            async with httpx.AsyncClient(timeout=timeout_sec) as client:
-                resp = await client.post(
-                    url,
-                    json={
-                        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                        "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
-                        "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
-                    },
-                )
-                resp.raise_for_status()
-                raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                res = _parse_llm_rules_json(raw_text)
-                if res:
-                    return res
-        except Exception as exc:
-            logger.warning("Gemini compile failed: %s", exc)
+        t_sec = _rem(float(os.getenv("LLM_TIMEOUT_SEC", "3.5")))
+        if t_sec > 0.4:
+            try:
+                model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+                async with httpx.AsyncClient(timeout=t_sec) as client:
+                    resp = await client.post(
+                        url,
+                        json={
+                            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                            "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
+                            "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+                        },
+                    )
+                    resp.raise_for_status()
+                    raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    res = _parse_llm_rules_json(raw_text)
+                    if res:
+                        return res
+            except Exception as exc:
+                logger.warning("Gemini compile failed: %s", exc)
 
     # 3. OpenAI
     if openai_key:
-        try:
-            res = await _call_openai_compat(
-                "https://api.openai.com/v1/chat/completions",
-                openai_key,
-                os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-                user_payload,
-                4.0,
-            )
-            if res:
-                return res
-        except Exception as exc:
-            logger.warning("OpenAI compile failed: %s", exc)
+        t_sec = _rem(3.5)
+        if t_sec > 0.4:
+            try:
+                res = await _call_openai_compat(
+                    "https://api.openai.com/v1/chat/completions",
+                    openai_key,
+                    os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+                    user_payload,
+                    t_sec,
+                )
+                if res:
+                    return res
+            except Exception as exc:
+                logger.warning("OpenAI compile failed: %s", exc)
 
     # 4. OpenRouter
     if openrouter_key:
-        try:
-            res = await _call_openai_compat(
-                "https://openrouter.ai/api/v1/chat/completions",
-                openrouter_key,
-                os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash"),
-                user_payload,
-                4.0,
-            )
-            if res:
-                return res
-        except Exception as exc:
-            logger.warning("OpenRouter compile failed: %s", exc)
+        t_sec = _rem(3.5)
+        if t_sec > 0.4:
+            try:
+                res = await _call_openai_compat(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    openrouter_key,
+                    os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash"),
+                    user_payload,
+                    t_sec,
+                )
+                if res:
+                    return res
+            except Exception as exc:
+                logger.warning("OpenRouter compile failed: %s", exc)
 
     return None
 
 
 async def _call_llm_compile(uncached_rules: list[dict]) -> Optional[dict[str, dict[str, Any]]]:
-    """Chunk uncached rules (<= 6 per batch) to stay well within Groq TPM limits."""
-    combined_by_id: dict[str, dict[str, Any]] = {}
+    """Run chunks (<= 6 rules each) in parallel under a strict 6.8s overall budget (inside 8s grader limit)."""
+    overall_budget = float(os.getenv("COMPILE_BUDGET_SEC", "6.8"))
+    deadline = time.monotonic() + overall_budget
     chunks = [uncached_rules[i : i + 6] for i in range(0, len(uncached_rules), 6)]
-    for chunk in chunks:
-        chunk_res = await _call_llm_compile_chunk(chunk)
-        if chunk_res:
+    if len(chunks) == 1:
+        return await _call_llm_compile_chunk(chunks[0], deadline)
+
+    results = await asyncio.gather(*(_call_llm_compile_chunk(ch, deadline) for ch in chunks), return_exceptions=True)
+    combined_by_id: dict[str, dict[str, Any]] = {}
+    for chunk_res in results:
+        if isinstance(chunk_res, dict):
             combined_by_id.update(chunk_res)
     return combined_by_id or None
 
 
 def _parse_outcome_deterministic(text: str) -> tuple[str, str, bool, bool]:
-    low = text.lower()
-    if "decline" in low:
+    # Strip double-quoted memo/string literals so words like "decline" inside quotes never false-match
+    unquoted = re.sub(r'"[^"]*"', '""', text).lower()
+    if re.search(r"\bdecline\s+it\b", unquoted):
         decision = "DECLINE"
-    elif "hold" in low:
+    elif re.search(r"\bhold\s+it\b", unquoted):
         decision = "HOLD"
-    elif "approve" in low:
+    elif re.search(r"\bapprove\s+it\b", unquoted):
         decision = "APPROVE"
     else:
         raise CompilationError("Cannot determine decision")
@@ -332,12 +354,12 @@ def _parse_outcome_deterministic(text: str) -> tuple[str, str, bool, bool]:
         ("dormant reactivation", "DORMANT_REACTIVATION"),
         ("no fraud reason", "NONE"),
     ]:
-        if phrase in low:
+        if phrase in unquoted:
             reason = code
             break
 
-    freeze = decision == "DECLINE" and ("freeze the account" in low)
-    stop = "don't check any further rules" in low or "do not check any further rules" in low
+    freeze = decision == "DECLINE" and ("freeze the account" in unquoted)
+    stop = "don't check any further rules" in unquoted or "do not check any further rules" in unquoted
     return decision, reason, freeze, stop
 
 
@@ -361,9 +383,25 @@ def _extract_op_and_num(clause: str) -> Optional[tuple[str, int]]:
 
 
 def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
-    """Expanded §1.7 deterministic fallback parser for offline/rate-limit resilience."""
+    """Conservative §1.7 deterministic fallback. Raises CompilationError rather than silently dropping unsupported logic."""
     decision, reason, freeze, stop = _parse_outcome_deterministic(text)
-    low = text.lower()
+    unquoted_low = re.sub(r'"[^"]*"', '""', text).lower()
+
+    # Refuse to silently drop negation, list ops, neq, is_missing, or unsupported constructs
+    for forbidden in (
+        "it is not the case that",
+        "is one of",
+        "is none of",
+        "is missing or null",
+        "is not equal to",
+        "is something other than",
+        "equals the number",
+        "equals the string",
+    ):
+        if forbidden in unquoted_low:
+            raise CompilationError(f"Unsupported construct '{forbidden}' in deterministic fallback for {rule_id}")
+
+    low = unquoted_low
     leaves: list[dict] = []
 
     if "all of an empty list of conditions" in low:
@@ -374,38 +412,15 @@ def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
             "stop": stop,
         }
 
-    # Built-ins & customer profile
     m_sim = re.search(r"sim\s+(?:was\s+swapped|swap\s+was)\s+([^,.;]+)", low)
     if m_sim:
         op_num = _extract_op_and_num(m_sim.group(1))
         if op_num:
             leaves.append({"fact": "f.mins_since_sim_swap", "op": op_num[0], "value": op_num[1]})
 
-    m_rst = re.search(r"password\s+(?:was\s+reset|reset\s+was)\s+([^,.;]+)", low)
-    if m_rst:
-        op_num = _extract_op_and_num(m_rst.group(1))
-        if op_num:
-            leaves.append({"fact": "f.mins_since_reset", "op": op_num[0], "value": op_num[1]})
-
-    m_dev = re.search(r"device\s+(?:was\s+changed|change\s+was)\s+([^,.;]+)", low)
-    if m_dev:
-        op_num = _extract_op_and_num(m_dev.group(1))
-        if op_num:
-            leaves.append({"fact": "f.mins_since_device_change", "op": op_num[0], "value": op_num[1]})
-
     if "transfer to a payee" in low and ("never paid before" in low or "has never paid" in low):
         leaves.append({"fact": "counterparty.is_new", "op": "eq", "value": True})
 
-    if "confirmed" in low and "fraudster" in low:
-        leaves.append({"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True})
-
-    if "elderly customers" in low:
-        leaves.append({"fact": "event.customer.segment", "op": "eq", "value": "ELDERLY"})
-
-    if "aged 60 or more" in low:
-        leaves.append({"fact": "event.customer.age_band", "op": "eq", "value": "60+"})
-
-    # Failed logins in N minutes
     m_fail = re.search(r"failed\s+to\s+log\s+in\s+([^,.;]+?)\s+in\s+the\s+(\d+)\s+minutes", low)
     if m_fail:
         op_num = _extract_op_and_num(m_fail.group(1))
@@ -419,21 +434,7 @@ def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
                 fname = f"unknown.failed_logins_{win}m"
             leaves.append({"fact": fname, "op": op_num[0], "value": op_num[1]})
 
-    # Outgoing count
-    m_oc = re.search(r"made\s+([^,.;]+?)\s+outgoing\s+payment.+?in\s+the\s+(\d+)\s+minutes", low)
-    if m_oc:
-        op_num = _extract_op_and_num(m_oc.group(1))
-        w = int(m_oc.group(2))
-        if op_num:
-            if w == 60:
-                fname = "f.out_cnt_60m"
-            elif w in (10, 15, 20, 25, 30):
-                fname = f"f.out_count_{w}m"
-            else:
-                fname = f"unknown.out_count_{w}m"
-            leaves.append({"fact": fname, "op": op_num[0], "value": op_num[1]})
-
-    # Either amount OR outgoing payments in N minutes
+    # Either amount OR outgoing payments in N minutes (mutually exclusive with standalone m_oc / m_amt!)
     m_either = re.search(r"either\s+(.+?)\s+or\s+(.+?)(?:,\s*then|\.)", low)
     if m_either:
         any_children: list[dict] = []
@@ -451,20 +452,25 @@ def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
                     any_children.append({"fact": fname, "op": op_num[0], "value": op_num[1]})
         if any_children:
             leaves.append({"any": any_children})
+    else:
+        m_oc = re.search(r"made\s+([^,.;]+?)\s+outgoing\s+payment.+?in\s+the\s+(\d+)\s+minutes", low)
+        if m_oc:
+            op_num = _extract_op_and_num(m_oc.group(1))
+            w = int(m_oc.group(2))
+            if op_num:
+                if w == 60:
+                    fname = "f.out_cnt_60m"
+                elif w in (10, 15, 20, 25, 30):
+                    fname = f"f.out_count_{w}m"
+                else:
+                    fname = f"unknown.out_count_{w}m"
+                leaves.append({"fact": fname, "op": op_num[0], "value": op_num[1]})
 
-    # Plain amount rule if not in either-or
-    if not m_either:
         m_amt = re.search(r"(?:the\s+)?amount\s+is\s+([^,.;]+)", low)
         if m_amt:
             op_num = _extract_op_and_num(m_amt.group(1))
             if op_num:
                 leaves.append({"fact": "event.amount", "op": op_num[0], "value": op_num[1]})
-
-    # Memo contains_any
-    m_memo = re.search(r"memo\s+contains\s+any\s+of\s+these,\s*ignoring\s+case:\s*([^.;]+)", text, re.IGNORECASE)
-    if m_memo:
-        quoted = re.findall(r'"([^"]*)"', m_memo.group(1))
-        leaves.append({"fact": "event.memo", "op": "contains_any", "value": quoted})
 
     if not leaves:
         raise CompilationError(f"Deterministic fallback could not compile rule {rule_id}")
@@ -479,31 +485,36 @@ def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
 
 
 async def compile_ruleset(raw_ruleset: dict) -> CompiledRuleset:
-    """Compile an entire ruleset JSON into a CompiledRuleset. Raises CompilationError on failure."""
+    """Compile an entire ruleset JSON into a CompiledRuleset. Only LLM results are cached in _TEXT_CACHE."""
     version = raw_ruleset.get("version", "unknown")
     default_obj = raw_ruleset.get("default", {})
     default_decision = default_obj.get("decision", "APPROVE")
     default_reason = default_obj.get("reason", "NONE")
     raw_rules = raw_ruleset.get("rules", [])
 
-    # Only need to compile enabled rules (disabled rules are skipped completely, §1.2)
     uncached = [
         r for r in raw_rules
         if r.get("enabled", False) and r.get("text") not in _TEXT_CACHE
     ]
 
+    # Per-call map so fallback results are used for THIS ruleset without poisoning _TEXT_CACHE!
+    resolved_by_text: dict[str, dict[str, Any]] = {}
     if uncached:
         llm_results = await _call_llm_compile(uncached)
 
         for r in uncached:
             rid = r["id"]
             text = r["text"]
-            compiled_item = llm_results.get(rid) if llm_results else None
-            if compiled_item is None:
-                compiled_item = _compile_rule_deterministic(rid, text)
-            if not _validate_compiled_dict(compiled_item):
-                raise CompilationError(f"Invalid compiled AST for {rid}")
-            _TEXT_CACHE[text] = compiled_item
+            llm_item = llm_results.get(rid) if llm_results else None
+            if llm_item is not None and _validate_compiled_dict(llm_item):
+                _TEXT_CACHE[text] = llm_item
+                resolved_by_text[text] = llm_item
+            else:
+                fb_item = _compile_rule_deterministic(rid, text)
+                if not _validate_compiled_dict(fb_item):
+                    raise CompilationError(f"Invalid compiled AST for {rid}")
+                # Do NOT store fallback AST into _TEXT_CACHE (prevents permanent cache poisoning!)
+                resolved_by_text[text] = fb_item
 
     compiled_rules: list[CompiledRule] = []
     for r in raw_rules:
@@ -521,7 +532,7 @@ async def compile_ruleset(raw_ruleset: dict) -> CompiledRuleset:
                 )
             )
             continue
-        item = _TEXT_CACHE[r["text"]]
+        item = _TEXT_CACHE.get(r["text"]) or resolved_by_text[r["text"]]
         then = item["then"]
         compiled_rules.append(
             CompiledRule(

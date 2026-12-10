@@ -21,6 +21,11 @@ app = FastAPI(title="Night Watch — Byte City Bank Rule Engine", version="1.0.0
 manager = SessionManager()
 
 
+@app.get("/")
+async def root() -> dict[str, str]:
+    return {"status": "ok", "service": "Night Watch API", "endpoints": "GET /health, POST /decide"}
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
