@@ -231,9 +231,10 @@ def evaluate_compiled_ruleset(
     matched_rules = [r["id"] for r in matched]
     reasons: list[str] = []
     for r in matched:
-        reason = r["then"]["reason"]
-        if reason != "NONE" and reason not in reasons:
-            reasons.append(reason)
+        if r["then"]["decision"] == decision:
+            reason = r["then"]["reason"]
+            if reason != "NONE" and reason not in reasons:
+                reasons.append(reason)
     reason_codes = reasons if reasons else ["NONE"]
     any_decline_freeze = any(
         bool(r["then"].get("freeze", False))

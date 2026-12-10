@@ -4,15 +4,43 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
+import time
+from pathlib import Path
 from typing import Any
 
 import httpx
 
+logger = logging.getLogger("night-watch.compiler")
+
+
+def _load_dotenv_if_present() -> None:
+    """Populate os.environ from a local .env file without overriding existing vars."""
+    env_path = Path(".env")
+    if not env_path.is_file():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except OSError:
+        pass
+
+
+_load_dotenv_if_present()
+
 from .keywords import (
     ALL_KEYWORDS,
     CARD_COUNT_WINDOW_MAP,
+    EVENT_FIELD_KEYWORDS,
     EVENT_TYPE_NAMES,
     FAILED_LOGINS_WINDOW_MAP,
     GRADED_FACT_KEYWORDS,
@@ -778,6 +806,26 @@ def _slugify(phrase: str) -> str:
     return cleaned[:48] or "unknown_fact"
 
 
+def _includes_current_event(p: str) -> bool:
+    """Determine whether a windowed feature phrase includes the current event."""
+    if re.search(
+        r"\b(?:not|without)\s+including\b|\bexcluding\s+(?:this|the\s+current)\b"
+        r"|\bcurrent\s+event\s+(?:does\s+not\s+count|is\s+not\s+included)\b"
+        r"|\bnot\s+counting\s+(?:this|the\s+current)\b",
+        p,
+    ):
+        return False
+    return bool(
+        re.search(
+            r"\b(?:(?:the\s+)?current\s+event\s+(?:(?:is\s+)?included|(?:also\s+)?counts)"
+            r"|(?:(?<!not\s)including\s+(?:this|the\s+current))"
+            r"|together\s+with\s+this|plus\s+this|along\s+with\s+this|counting\s+this"
+            r"|with\s+this\s+\w+\s+included)\b",
+            p,
+        )
+    )
+
+
 def _resolve_fact_keyword(raw_phrase: str, full_leaf_unmasked: str) -> str:
     """Map a natural-English condition leaf phrase to an exact Keyword Table entry or __undefined__.<slug>."""
     p = full_leaf_unmasked.lower()
@@ -835,13 +883,7 @@ def _resolve_fact_keyword(raw_phrase: str, full_leaf_unmasked: str) -> str:
             if w == 30:
                 return "f.cp_senders_30m"
             if w == 60:
-                inc = bool(
-                    re.search(
-                        r"\b(?:(?:the\s+)?current\s+event\s+(?:(?:is\s+)?included|(?:also\s+)?counts)|including\s+(?:this|the\s+current)|plus\s+this|along\s+with\s+this|counting\s+this|with\s+this\s+\w+\s+included)\b",
-                        p,
-                    )
-                )
-                return "f.senders_to_cp_60m" if inc else "f.payers_60m"
+                return "f.senders_to_cp_60m" if _includes_current_event(p) else "f.payers_60m"
             return f"__undefined__.payers_{w}m"
 
         # 8) Outgoing payments (sum vs count, including new-payee sum)
@@ -853,13 +895,7 @@ def _resolve_fact_keyword(raw_phrase: str, full_leaf_unmasked: str) -> str:
         )
         if is_outgoing:
             if re.search(r"\bsum\b|\btotal(?:\s+amount)?\b|\bspent\b|\bvolume\b", p):
-                inc = bool(
-                    re.search(
-                        r"\b(?:(?:the\s+)?current\s+event\s+(?:(?:is\s+)?included|(?:also\s+)?counts)|including\s+(?:this|the\s+current)|together\s+with\s+this|plus\s+this|with\s+this\s+\w+\s+included)\b",
-                        p,
-                    )
-                )
-                if inc:
+                if _includes_current_event(p):
                     return "f.out_sum_30m_inc" if w == 30 else f"__undefined__.out_sum_{w}m_inc"
                 return OUT_SUM_EXC_WINDOW_MAP.get(w, f"__undefined__.out_sum_{w}m")
             return OUT_COUNT_WINDOW_MAP.get(w, f"__undefined__.out_count_{w}m")
@@ -889,7 +925,7 @@ def _resolve_fact_keyword(raw_phrase: str, full_leaf_unmasked: str) -> str:
         if re.search(r"\bmfs\s+cash[- ]?outs?\b|\bcash[- ]?outs?\b", p):
             if re.search(r"\blargest\b|\bmax(?:imum)?\b|\bbiggest\b|\bhighest\b", p):
                 return "f.cash_max_45m" if w == 45 else f"__undefined__.cash_max_{w}m"
-            if re.search(r"\bsame\s+customer\b", p):
+            if re.search(r"\bcustomer\b", p):
                 return "f.cash_count_60m" if w == 60 else f"__undefined__.cash_count_{w}m"
             return "f.cashouts_10m" if w == 10 else f"__undefined__.cashouts_{w}m"
 
@@ -912,17 +948,25 @@ def _resolve_fact_keyword(raw_phrase: str, full_leaf_unmasked: str) -> str:
         return "event.memo"
 
     if re.search(r"\bmethod\b|\bhow\s+the\s+password\s+was\s+reset\b", lhs):
-        if re.search(r"\blatest\s+earlier\b|\blast\s+password\s+reset\b|\bprevious\s+password\s+reset\b", p):
+        if re.search(
+            r"\blatest\s+earlier\b|\blast\s+password\s+reset\b|\bprevious\s+password\s+reset\b"
+            r"|\blatest\s+password\s+reset\b|\blatest\s+reset\b",
+            p,
+        ):
             return "f.last_reset_method"
         return "event.method"
 
     if re.search(r"\bnew\s+device\b|\bdevice\s+after\s+(?:the\s+)?(?:device\s+)?change\b", lhs):
-        if re.search(r"\blatest\s+earlier\b|\blast\s+device\s+change\b|\bprevious\s+device\s+change\b", p):
+        if re.search(
+            r"\blatest\b|\blast\b|\bearlier\b|\bprevious\b"
+            r"|\bcustomer(?:'s)?\s+new\s+device\b|\bsame\s+customer\b",
+            p,
+        ):
             return "f.new_device"
         return "event.new_device_id"
 
     # Minutes since ...
-    if re.search(r"\bminutes?\b|\bmins?\b|\bago\b|\bsince\b", p):
+    if not re.search(r"\bdays?\b", p) and re.search(r"\bminutes?\b|\bmins?\b|\bago\b|\bsince\b", p):
         if re.search(r"\bbeneficiary\b|\badded\s+(?:this\s+)?payee\b|\bsaved\s+(?:this\s+)?payee\b", p):
             return "counterparty.mins_since_beneficiary_add"
         if re.search(r"\bsim\b", p):
@@ -953,7 +997,8 @@ def _resolve_fact_keyword(raw_phrase: str, full_leaf_unmasked: str) -> str:
 
     if re.search(
         r"\bgeo\s+is\s+(?:the\s+)?(?:customer's\s+)?(?:usual\s+city|home)\b"
-        r"|\bwhether\s+(?:the\s+)?(?:event(?:'s)?\s+)?(?:geo|location)\s+is\b"
+        r"|\bwhether\s+(?:the\s+)?(?:event(?:'s)?\s+)?(?:geo|location|city|district)\b.*\b(?:home|usual)\s+(?:geo|location|city|district)\b"
+        r"|\b(?:event(?:'s)?\s+(?:geo|location|city|district))\s+(?:is|equals|matches)\s+(?:the\s+)?(?:customer(?:'s)?\s+)?(?:home|usual)\b"
         r"|\bfrom\s+(?:their|the\s+customer's)\s+(?:usual\s+city|home\s+geo|home\s+city)\b"
         r"|\baway\s+from\s+(?:their\s+usual|home)\b"
         r"|\boutside\s+(?:their|the\s+customer's)\s+usual\s+city\b"
@@ -978,7 +1023,7 @@ def _resolve_fact_keyword(raw_phrase: str, full_leaf_unmasked: str) -> str:
     if re.search(r"\baccount\s+was\s+opened\b|\baccount\s+age\b|\bsince\s+opening\b", lhs):
         return "event.customer.account_age_days"
 
-    if re.search(r"\blast\s+active\b|\blast\s+activity\s+before\s+tonight\b", lhs):
+    if re.search(r"\blast\s+active\b|\blast\s+activity\b", lhs):
         return "event.customer.last_active_days"
 
     if re.search(r"\busual\s+city\b|\bhome\s+(?:city|district|geo)\b", lhs):
@@ -1158,30 +1203,27 @@ def _parse_leaf(
             return {"fact": "event.customer.age_band", "op": op, "value": aval}
 
     # 4. Explicit neq ("is not equal to", "is something other than", "does not equal")
-    neq_m = re.search(
+    neq_pat = re.compile(
         r"\b(?:is\s+not\s+equal\s+to|is\s+something\s+other\s+than|does\s+not\s+equal)\s+",
-        s_outer,
         re.I,
     )
-    if neq_m:
+    for neq_m in reversed(list(neq_pat.finditer(s_outer))):
         lhs = s_outer[: neq_m.start()].strip()
         rhs = s_outer[neq_m.end() :].strip()
-        ok, val, _ = _parse_single_value_token(rhs, strings)
-        if not ok:
-            raise RuleCompilationError(f"Cannot parse neq value in: {s_clean}")
-        fact = _resolve_fact_keyword(lhs, full_unmasked)
-        return {"fact": fact, "op": "neq", "value": val}
+        ok, val, consumed = _parse_single_value_token(rhs, strings)
+        if ok and rhs[consumed:].strip(" .") == "":
+            fact = _resolve_fact_keyword(lhs, full_unmasked)
+            return {"fact": fact, "op": "neq", "value": val}
 
     # 5. Explicit eq ("is equal to", "equals")
-    eq_m = re.search(r"\b(?:is\s+equal\s+to|equals)\s+", s_outer, re.I)
-    if eq_m:
+    eq_pat = re.compile(r"\b(?:is\s+equal\s+to|equals)\s+", re.I)
+    for eq_m in reversed(list(eq_pat.finditer(s_outer))):
         lhs = s_outer[: eq_m.start()].strip()
         rhs = s_outer[eq_m.end() :].strip()
-        ok, val, _ = _parse_single_value_token(rhs, strings)
-        if not ok:
-            raise RuleCompilationError(f"Cannot parse eq value in: {s_clean}")
-        fact = _resolve_fact_keyword(lhs, full_unmasked)
-        return {"fact": fact, "op": "eq", "value": val}
+        ok, val, consumed = _parse_single_value_token(rhs, strings)
+        if ok and rhs[consumed:].strip(" .") == "":
+            fact = _resolve_fact_keyword(lhs, full_unmasked)
+            return {"fact": fact, "op": "eq", "value": val}
 
     # 6. Numeric boundary comparisons (strip inner feature filter/window tokens first!)
     boundary_pats: list[tuple[re.Pattern[str], str]] = [
@@ -1219,9 +1261,9 @@ def _parse_leaf(
             return {"fact": fact, "op": bop, "value": val}
 
     # 7. Implicit eq with quoted string, boolean, number, or plain-word enum/idiom
-    # Check quoted string / explicit type token first
+    # Check quoted string / explicit type token at the end of the clause first
     type_m = re.search(
-        r"\b(?:is|was)\s+(?:the\s+(?:number|string|boolean)\s+)?(?:__STR_\d+__|-?\d+|true|false)\b",
+        r"\b(?:is|was)\s+(?:the\s+(?:number|string|boolean)\s+)?(?:__STR_\d+__|-?\d+|true|false)\s*\.?$",
         s_outer,
         re.I,
     )
@@ -1372,33 +1414,141 @@ def _validate_compiled_rule_body(body: Any) -> bool:
     return _validate_condition_ast(when)
 
 
-def _select_llm_provider() -> tuple[str, str, str] | None:
-    """Return (provider, api_key, endpoint) if an LLM API key is configured in env."""
-    gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if gemini_key:
-        return (
-            "gemini",
-            gemini_key,
-            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={gemini_key}",
-        )
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if openai_key:
-        return ("openai", openai_key, "https://api.openai.com/v1/chat/completions")
-    groq_key = os.getenv("GROQ_API_KEY")
-    if groq_key:
-        return ("groq", groq_key, "https://api.groq.com/openai/v1/chat/completions")
-    openrouter_key = os.getenv("OPENROUTER_API_KEY")
-    if openrouter_key:
-        return ("openrouter", openrouter_key, "https://openrouter.ai/api/v1/chat/completions")
-    return None
+_LLM_FACT_ALIASES: dict[str, str] = {
+    "f.card_count_5m": "f.card_cnt_5m",
+    "f.card_cnt_10m": "f.card_count_10m",
+    "f.card_count_15m": "f.card_txn_15m",
+    "f.card_cnt_15m": "f.card_txn_15m",
+    "f.card_count_30m": "f.card_30m",
+    "f.card_cnt_30m": "f.card_30m",
+    "f.failed_logins_25m": "f.failed_25m",
+    "f.out_count_60m": "f.out_cnt_60m",
+    "f.out_cnt_10m": "f.out_count_10m",
+    "f.out_cnt_15m": "f.out_count_15m",
+    "f.out_cnt_20m": "f.out_count_20m",
+    "f.out_cnt_25m": "f.out_count_25m",
+    "f.out_cnt_30m": "f.out_count_30m",
+    "f.senders_60m": "f.payers_60m",
+    "unknown.senders_60m": "f.payers_60m",
+    "f.cashouts_60m": "f.cash_count_60m",
+    "unknown.cashouts_60m": "f.cash_count_60m",
+    "f.mins_since_beneficiary_add": "counterparty.mins_since_beneficiary_add",
+    "f.is_new": "counterparty.is_new",
+    "f.confirmed_fraud": "counterparty.confirmed_fraud",
+    "f.first_seen_days": "counterparty.first_seen_days",
+    "f.balance": "account.balance",
+    "f.hour": "txn.hour",
+    "f.geo_is_home": "txn.geo_is_home",
+    "f.amount_pct_of_monthly_avg": "txn.amount_pct_of_monthly_avg",
+}
+
+
+def _normalize_llm_fact_name(fact: str) -> str:
+    if fact in _LLM_FACT_ALIASES:
+        return _LLM_FACT_ALIASES[fact]
+    if fact in ALL_KEYWORDS:
+        return fact
+    if f"event.{fact}" in EVENT_FIELD_KEYWORDS:
+        return f"event.{fact}"
+    if fact.startswith("unknown."):
+        tail = fact[8:]
+        for cand in (f"f.{tail}", tail):
+            if cand in _LLM_FACT_ALIASES:
+                return _LLM_FACT_ALIASES[cand]
+            if cand in ALL_KEYWORDS:
+                return cand
+        return f"__undefined__.{tail}"
+    return fact
+
+
+def _normalize_llm_condition(node: Any) -> None:
+    if not isinstance(node, dict):
+        return
+    if "fact" in node and isinstance(node["fact"], str):
+        node["fact"] = _normalize_llm_fact_name(node["fact"])
+        return
+    for key in ("all", "any"):
+        children = node.get(key)
+        if isinstance(children, list):
+            for c in children:
+                _normalize_llm_condition(c)
+    if "not" in node:
+        _normalize_llm_condition(node["not"])
+
+
+def _strip_json_fences(raw: str) -> str:
+    s = raw.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    return s.strip()
+
+
+def _parse_llm_batch_response(raw_text: str, texts: list[str]) -> dict[str, dict[str, Any]]:
+    parsed = json.loads(_strip_json_fences(raw_text))
+    out: dict[str, dict[str, Any]] = {}
+    if not isinstance(parsed, dict):
+        return out
+    for idx_str, item in parsed.items():
+        try:
+            idx = int(idx_str)
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= idx < len(texts)) or not isinstance(item, dict):
+            continue
+        _normalize_llm_condition(item.get("when"))
+        if _validate_compiled_rule_body(item):
+            out[texts[idx]] = {
+                "when": item["when"],
+                "then": {
+                    "decision": item["then"]["decision"],
+                    "reason": item["then"]["reason"],
+                    "freeze": bool(item["then"].get("freeze", False)),
+                },
+                "stop": bool(item["stop"]),
+            }
+    return out
+
+
+async def _call_openai_compat_batch(
+    client: httpx.AsyncClient,
+    endpoint: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    timeout_sec: float,
+    extra_body: dict[str, Any] | None = None,
+) -> str:
+    body: dict[str, Any] = {
+        "model": model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if extra_body:
+        body.update(extra_body)
+    resp = await client.post(
+        endpoint,
+        headers={"Authorization": f"Bearer {api_key}"},
+        json=body,
+        timeout=timeout_sec,
+    )
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]["content"]
 
 
 async def _batch_compile_via_llm(texts: list[str]) -> dict[str, dict[str, Any]]:
-    """Optional async LLM fallback: batch compile uncached rule texts within <= 4.5s."""
-    provider_info = _select_llm_provider()
-    if not provider_info or not texts:
+    """Optional async LLM fallback with per-provider model fallback chains."""
+    if not texts:
         return {}
-    provider, api_key, endpoint = provider_info
+
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    gemini_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+
+    if not (groq_key or gemini_key or openai_key or openrouter_key):
+        return {}
 
     kw_list = "\n".join(
         f"- {k} ({KEYWORD_METADATA[k].value_type}): {KEYWORD_METADATA[k].meaning}"
@@ -1409,59 +1559,122 @@ async def _batch_compile_via_llm(texts: list[str]) -> dict[str, dict[str, Any]]:
         "Output ONLY a JSON object mapping the string index ('0', '1', ...) to "
         '{"when": <condition>, "then": {"decision": "APPROVE|HOLD|DECLINE", "reason": "...", "freeze": bool}, "stop": bool}.\n'
         "Operators: eq, neq, gt, gte, lt, lte, in, not_in, contains_any, is_missing.\n"
-        "Undefined facts/windows MUST use fact=\"__undefined__.<slug>\".\n"
+        'Undefined facts/windows MUST use fact="__undefined__.<slug>".\n'
         f"Allowed keywords:\n{kw_list}\n\n"
         "Rules:\n" + "\n".join(f"{i}: {t}" for i, t in enumerate(texts))
     )
 
     try:
-        async with httpx.AsyncClient(timeout=4.5) as client:
-            if provider == "gemini":
-                resp = await client.post(
-                    endpoint,
-                    json={
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
-                    },
-                )
-                resp.raise_for_status()
-                raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-            else:
-                model = {
-                    "openai": "gpt-4o-mini",
-                    "groq": "llama-3.3-70b-versatile",
-                    "openrouter": "google/gemini-2.0-flash-001",
-                }[provider]
-                resp = await client.post(
-                    endpoint,
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    json={
-                        "model": model,
-                        "temperature": 0,
-                        "response_format": {"type": "json_object"},
-                        "messages": [{"role": "user", "content": prompt}],
-                    },
-                )
-                resp.raise_for_status()
-                raw_text = resp.json()["choices"][0]["message"]["content"]
+        total_budget = float(os.getenv("LLM_TIMEOUT_SEC", "4.5"))
+    except ValueError:
+        total_budget = 4.5
+    deadline = time.monotonic() + max(0.5, total_budget)
 
-        parsed = json.loads(raw_text)
-        out: dict[str, dict[str, Any]] = {}
-        for idx_str, item in parsed.items():
-            idx = int(idx_str)
-            if 0 <= idx < len(texts) and _validate_compiled_rule_body(item):
-                out[texts[idx]] = {
-                    "when": item["when"],
-                    "then": {
-                        "decision": item["then"]["decision"],
-                        "reason": item["then"]["reason"],
-                        "freeze": bool(item["then"].get("freeze", False)),
-                    },
-                    "stop": bool(item["stop"]),
-                }
-        return out
-    except Exception:
-        return {}
+    def _rem(cap: float = 3.5) -> float:
+        return min(cap, deadline - time.monotonic())
+
+    async with httpx.AsyncClient() as client:
+        # 1. Groq chain (env override -> qwen3.8-27b -> gpt-oss-120b -> gpt-oss-20b)
+        if groq_key:
+            primary_groq = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
+            groq_models: list[str] = []
+            for candidate in (primary_groq, "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+                if candidate and candidate not in groq_models:
+                    groq_models.append(candidate)
+            for model in groq_models:
+                t_sec = _rem(3.5)
+                if t_sec <= 0.3:
+                    return {}
+                extra = {"reasoning_effort": "low"} if model.startswith("openai/gpt-oss") else None
+                try:
+                    raw_text = await _call_openai_compat_batch(
+                        client,
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        groq_key,
+                        model,
+                        prompt,
+                        t_sec,
+                        extra_body=extra,
+                    )
+                    res = _parse_llm_batch_response(raw_text, texts)
+                    if res:
+                        return res
+                except Exception as exc:
+                    logger.warning("Groq model %s failed (%s); trying fallback", model, exc)
+
+        # 2. Gemini chain
+        if gemini_key:
+            primary_gemini = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+            gemini_models: list[str] = []
+            for candidate in (primary_gemini, "gemini-2.5-flash", "gemini-2.0-flash"):
+                if candidate and candidate not in gemini_models:
+                    gemini_models.append(candidate)
+            for model in gemini_models:
+                t_sec = _rem(3.5)
+                if t_sec <= 0.3:
+                    return {}
+                endpoint = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{model}:generateContent?key={gemini_key}"
+                )
+                try:
+                    resp = await client.post(
+                        endpoint,
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+                        },
+                        timeout=t_sec,
+                    )
+                    resp.raise_for_status()
+                    raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    res = _parse_llm_batch_response(raw_text, texts)
+                    if res:
+                        return res
+                except Exception as exc:
+                    logger.warning("Gemini model %s failed (%s); trying fallback", model, exc)
+
+        # 3. OpenAI
+        if openai_key:
+            t_sec = _rem(3.5)
+            if t_sec > 0.3:
+                model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+                try:
+                    raw_text = await _call_openai_compat_batch(
+                        client,
+                        "https://api.openai.com/v1/chat/completions",
+                        openai_key,
+                        model,
+                        prompt,
+                        t_sec,
+                    )
+                    res = _parse_llm_batch_response(raw_text, texts)
+                    if res:
+                        return res
+                except Exception as exc:
+                    logger.warning("OpenAI model %s failed: %s", model, exc)
+
+        # 4. OpenRouter
+        if openrouter_key:
+            t_sec = _rem(3.5)
+            if t_sec > 0.3:
+                model = os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash").strip() or "google/gemini-2.5-flash"
+                try:
+                    raw_text = await _call_openai_compat_batch(
+                        client,
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        openrouter_key,
+                        model,
+                        prompt,
+                        t_sec,
+                    )
+                    res = _parse_llm_batch_response(raw_text, texts)
+                    if res:
+                        return res
+                except Exception as exc:
+                    logger.warning("OpenRouter model %s failed: %s", model, exc)
+
+    return {}
 
 
 def _collect_graded_facts(node: dict[str, Any], out: list[str], seen: set[str]) -> None:

@@ -81,7 +81,7 @@ When deploying on Render Free, configure **UptimeRobot** to keep the instance wa
 
 - **Development Assistants:** **Google Antigravity (Gemini models)** used for specification verification across the problem statement and rule language, deterministic rule compiler design, and automated test generation.
 - **Default Runtime Compiler:** Zero-key `<1 ms` deterministic semantic parser (`night_watch/compiler.py`).
-- **Optional Runtime LLM Batch Fallback (via env vars):** **Google Gemini (`gemini-2.0-flash`)**, **Groq (`llama-3.3-70b-versatile`)**, **OpenAI (`gpt-4o-mini`)**, and **OpenRouter (`google/gemini-2.0-flash-001`)**.
+- **Optional Runtime LLM Batch Fallback (via env vars):** **Groq (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`)**, **Google Gemini (`gemini-2.5-flash`, `gemini-2.0-flash`)**, **OpenAI (`gpt-4o-mini`)**, and **OpenRouter (`google/gemini-2.5-flash`)**.
 
 ---
 

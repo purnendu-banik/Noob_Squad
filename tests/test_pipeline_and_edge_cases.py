@@ -241,7 +241,8 @@ def test_dim2_rule_engine_priority_tiebreak_stop_aggregation_and_422(monkeypatch
             b2 = r2.json()
             assert b2["matched_rules"] == ["R-LOW-PRIO", "R-A", "R-B"]
             assert b2["decision"] == "DECLINE"
-            assert b2["reason_codes"] == ["ACCOUNT_TAKEOVER", "MULE_ACTIVITY"]
+            # Clarification #2: only reasons from rules matching the winning decision (DECLINE)
+            assert b2["reason_codes"] == ["MULE_ACTIVITY"]
             assert b2["actions"] == []  # R-a with freeze did not run because R-B had stop=true
 
             # Simulate 422 on RULES_UPDATE: takes seq=3, duplicate returns 422, previous ruleset stays in force
@@ -293,6 +294,49 @@ def test_dim2_rule_engine_priority_tiebreak_stop_aggregation_and_422(monkeypatch
             r4 = await c.post("/decide", json=_transfer(sid, 4, "2026-12-10T22:07:00+06:00", amount=500))
             assert r4.status_code == 200
             assert r4.json()["matched_rules"] == ["R-LOW-PRIO", "R-A", "R-B"]
+
+            # Multiple matching DECLINE rules preserve all unique DECLINE reasons while ignoring HOLD reasons
+            r5 = await c.post(
+                "/decide",
+                json={
+                    "session_id": sid,
+                    "seq": 5,
+                    "ts": "2026-12-10T22:08:00+06:00",
+                    "received_at": "2026-12-10T22:08:00+06:00",
+                    "type": "RULES_UPDATE",
+                    "rules": {
+                        "version": "R-MULTI-DEC",
+                        "default": {"decision": "APPROVE", "reason": "NONE"},
+                        "rules": [
+                            {
+                                "id": "R-HOLD-SCAM",
+                                "priority": 5,
+                                "enabled": True,
+                                "text": "If the transaction amount is 100 or more, then hold it for the analysts as a social engineering scam, and keep checking the rest.",
+                            },
+                            {
+                                "id": "R-DEC-CARD",
+                                "priority": 10,
+                                "enabled": True,
+                                "text": "If the transaction amount is 100 or more, then decline it as card testing, and keep checking the rest.",
+                            },
+                            {
+                                "id": "R-DEC-MULE",
+                                "priority": 20,
+                                "enabled": True,
+                                "text": "If the transaction amount is 100 or more, then decline it as mule activity, and don't check any further rules.",
+                            },
+                        ],
+                    },
+                },
+            )
+            assert r5.status_code == 200
+            r6 = await c.post("/decide", json=_transfer(sid, 6, "2026-12-10T22:09:00+06:00", amount=500))
+            assert r6.status_code == 200
+            b6 = r6.json()
+            assert b6["matched_rules"] == ["R-HOLD-SCAM", "R-DEC-CARD", "R-DEC-MULE"]
+            assert b6["decision"] == "DECLINE"
+            assert b6["reason_codes"] == ["CARD_TESTING", "MULE_ACTIVITY"]
 
             # Also verify SESSION_START 422 creates session with config/accounts and uses default
             sid_422 = "S-DIM2-START422"
@@ -778,6 +822,12 @@ def test_dim7_idempotency_after_rules_update_and_bool_vs_int() -> None:
             r3_dup = await c.post("/decide", json=tr_ev)
             assert r3_dup.status_code == 200
             assert r3_dup.json() == orig_b3
+
+            # Clarification #3: retry of seq 3 with updated received_at MUST return 200 (not 409)
+            tr_retry_new_recv = {**tr_ev, "received_at": "2026-12-10T22:02:15+06:00"}
+            r3_retry = await c.post("/decide", json=tr_retry_new_recv)
+            assert r3_retry.status_code == 200
+            assert r3_retry.json() == orig_b3
 
             # PAYLOAD_MISMATCH with True vs 1 on login_ev (success: 1 instead of True) -> Wait: validation runs first!
             # Wait: validation rejects success=1 as INVALID_FIELD (400), whereas on an unlisted extra field (ignored by validation,

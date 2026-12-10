@@ -15,8 +15,9 @@ MAX_GAP_WAIT_SECONDS = 6.5
 
 
 def canonical_payload(event: dict[str, Any]) -> str:
-    """Serialize an event canonically so True != 1 and key order is normalized."""
-    return json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """Serialize an event canonically excluding non-semantic arrival metadata (received_at)."""
+    normalized = {k: v for k, v in event.items() if k != "received_at"}
+    return json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _ack_body() -> dict[str, Any]:
