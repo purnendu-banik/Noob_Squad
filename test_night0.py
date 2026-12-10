@@ -40,6 +40,8 @@ async def test_health_and_night_0_exact_replay():
         r_health = await client.get("/health")
         assert r_health.status_code == 200
         assert r_health.json() == {"status": "ok"}
+        assert (await client.head("/")).status_code == 200
+        assert (await client.head("/health")).status_code == 200
 
         # Deliver seq 1 and seq 2 sequentially
         for idx in (0, 1):
