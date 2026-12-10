@@ -164,12 +164,13 @@ def eval_condition(cond: dict, event: dict, computed_facts: dict[str, Any]) -> b
         return _eval_leaf(cond["fact"], cond.get("op", ""), cond.get("value"), event, computed_facts)
     if "all" in cond:
         children = cond["all"]
-        return all(eval_condition(c, event, computed_facts) for c in children)
+        return isinstance(children, list) and all(eval_condition(c, event, computed_facts) for c in children)
     if "any" in cond:
         children = cond["any"]
-        return any(eval_condition(c, event, computed_facts) for c in children)
+        return isinstance(children, list) and any(eval_condition(c, event, computed_facts) for c in children)
     if "not" in cond:
-        return not eval_condition(cond["not"], event, computed_facts)
+        child = cond["not"]
+        return isinstance(child, dict) and (not eval_condition(child, event, computed_facts))
     return False
 
 

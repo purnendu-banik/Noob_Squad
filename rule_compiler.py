@@ -15,6 +15,7 @@ import os
 import re
 import time
 from typing import Any, Optional
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -27,6 +28,8 @@ VALID_OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_an
 
 # Cache compiled (when, decision, reason, freeze, stop) by exact English rule text
 _TEXT_CACHE: dict[str, dict[str, Any]] = {}
+# Coalesce concurrent compilations of identical rule text on the same event loop
+_INFLIGHT_BY_LOOP: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Future]] = WeakKeyDictionary()
 
 SYSTEM_PROMPT = """Compile Byte City Bank spoken-English fraud rules into STRICT JSON:
 {"rules":[{"id":"<id>","when":<cond>,"then":{"decision":"APPROVE"|"HOLD"|"DECLINE","reason":"<reason>","freeze":true|false},"stop":true|false}]}
@@ -71,7 +74,7 @@ Time-since & latest-event features (NO fixed window — any "X minutes ago or le
 Windowed features (MATCH WINDOW, ENTITY, AND INCL/EXCL CURRENT EXACTLY):
 - Card (same card_id): f.card_cnt_5m (5m cnt), f.card_count_10m (10m all cnt), f.small_card_10m (10m cnt amount<=100), f.card_txn_15m (15m cnt), f.card_30m (30m cnt), f.card_max_30m (30m max excl), f.card_max_120m (120m max INCL current).
 - MFS cash-out: f.cashouts_10m (10m MFS cash-out count same account), f.cash_max_45m (45m MFS cash-out max amount same account), f.cash_count_60m (60m MFS cash-out count same customer), f.agents_90m (90m distinct agent_id same account INCL current).
-- Distinct senders to same payee (TRANSFER): f.senders_15m (15m INCL), f.cp_senders_30m (30m INCL), f.payers_60m (60m EXCL current — NEVER invent _excl!), f.senders_to_cp_60m (60m INCL current).
+- Distinct senders to same payee (TRANSFER): f.senders_15m (15m INCL), f.cp_senders_30m (30m INCL), f.payers_60m (60m EXCL current), f.senders_to_cp_60m (60m INCL current).
 - Failed logins: f.failed_logins_20m, f.failed_25m (25m!), f.failed_logins_30m, f.failed_logins_45m, f.failed_logins_60m (same customer); f.dev_fail_30m (30m same device).
 - Outgoing payments (4 kinds, same account): count f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m, f.out_cnt_60m (60m!); sum excl f.out_sum_15m, f.out_sum_30m, f.out_sum_60m, f.out_sum_90m; sum INCL f.out_sum_30m_inc; new-payee transfers sum f.out_new_sum_90m (90m); max transfer f.tr_max_60m (60m).
 - Other: f.bills_20m (20m BILL_PAY cnt same account), f.cust_amt_60m (60m sum TRANSFER/LOGIN same customer), f.dev_big_60m (60m cnt TRANSFER/MFS_CASHOUT >=10000 same device), f.dev_people_60m (60m distinct customer.id LOGIN/TRANSFER same device), f.devices_60m (60m distinct device_id LOGIN same customer).
@@ -107,12 +110,37 @@ _FACT_ALIASES = {
     "f.geo_is_home": "txn.geo_is_home",
     "f.amount_pct_of_monthly_avg": "txn.amount_pct_of_monthly_avg",
     "f.senders_to_cp_60m_excl": "f.payers_60m",
+    "unknown.senders_to_cp_60m_excl": "f.payers_60m",
     "f.cp_senders_60m_excl": "f.payers_60m",
     "f.cp_senders_60m": "f.senders_to_cp_60m",
     "f.cp_senders_15m": "f.senders_15m",
     "f.cashouts_60m": "f.cash_count_60m",
     "unknown.cashouts_60m": "f.cash_count_60m",
 }
+
+
+def _normalize_fact_name(fact: str) -> str:
+    """Repair common LLM naming drift (aliases, missing event. prefix, spurious _excl)."""
+    if fact in _FACT_ALIASES:
+        return _FACT_ALIASES[fact]
+    if fact in ALL_KEYWORDS:
+        return fact
+    if f"event.{fact}" in VALID_EVENT_FIELDS:
+        return f"event.{fact}"
+    candidates: list[str] = []
+    if fact.startswith("unknown."):
+        tail = fact[8:]
+        candidates.extend([f"f.{tail}", tail])
+        if tail.endswith("_excl"):
+            candidates.extend([f"f.{tail[:-5]}", tail[:-5]])
+    elif fact.endswith("_excl"):
+        candidates.append(fact[:-5])
+    for cand in candidates:
+        if cand in _FACT_ALIASES:
+            return _FACT_ALIASES[cand]
+        if cand in ALL_KEYWORDS:
+            return cand
+    return fact
 
 
 def _validate_condition(cond: Any, depth: int = 0) -> bool:
@@ -122,12 +150,7 @@ def _validate_condition(cond: Any, depth: int = 0) -> bool:
         fact = cond["fact"]
         if not isinstance(fact, str) or len(fact) == 0 or cond.get("op") not in VALID_OPS:
             return False
-        if fact in _FACT_ALIASES:
-            fact = _FACT_ALIASES[fact]
-            cond["fact"] = fact
-        elif fact not in ALL_KEYWORDS and f"event.{fact}" in VALID_EVENT_FIELDS:
-            fact = f"event.{fact}"
-            cond["fact"] = fact
+        cond["fact"] = _normalize_fact_name(fact)
         return True
     if "all" in cond:
         return isinstance(cond["all"], list) and all(_validate_condition(c, depth + 1) for c in cond["all"])
@@ -485,36 +508,78 @@ def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
 
 
 async def compile_ruleset(raw_ruleset: dict) -> CompiledRuleset:
-    """Compile an entire ruleset JSON into a CompiledRuleset. Only LLM results are cached in _TEXT_CACHE."""
+    """Compile an entire ruleset JSON into a CompiledRuleset.
+
+    Only validated LLM results are persisted in _TEXT_CACHE (fallback ASTs are never cached).
+    Identical uncached rule texts arriving concurrently coalesce onto one in-flight compile.
+    """
     version = raw_ruleset.get("version", "unknown")
     default_obj = raw_ruleset.get("default", {})
     default_decision = default_obj.get("decision", "APPROVE")
     default_reason = default_obj.get("reason", "NONE")
     raw_rules = raw_ruleset.get("rules", [])
 
-    uncached = [
-        r for r in raw_rules
-        if r.get("enabled", False) and r.get("text") not in _TEXT_CACHE
-    ]
+    loop = asyncio.get_running_loop()
+    inflight = _INFLIGHT_BY_LOOP.setdefault(loop, {})
 
-    # Per-call map so fallback results are used for THIS ruleset without poisoning _TEXT_CACHE!
     resolved_by_text: dict[str, dict[str, Any]] = {}
-    if uncached:
-        llm_results = await _call_llm_compile(uncached)
+    wait_futures: dict[str, asyncio.Future] = {}
+    owner_rules: list[dict] = []
+    owner_futures: dict[str, asyncio.Future] = {}
+    seen_texts: set[str] = set()
 
-        for r in uncached:
-            rid = r["id"]
-            text = r["text"]
-            llm_item = llm_results.get(rid) if llm_results else None
-            if llm_item is not None and _validate_compiled_dict(llm_item):
-                _TEXT_CACHE[text] = llm_item
-                resolved_by_text[text] = llm_item
-            else:
-                fb_item = _compile_rule_deterministic(rid, text)
-                if not _validate_compiled_dict(fb_item):
-                    raise CompilationError(f"Invalid compiled AST for {rid}")
-                # Do NOT store fallback AST into _TEXT_CACHE (prevents permanent cache poisoning!)
-                resolved_by_text[text] = fb_item
+    for r in raw_rules:
+        if not r.get("enabled", False):
+            continue
+        text = r.get("text", "")
+        if text in _TEXT_CACHE or text in seen_texts:
+            continue
+        seen_texts.add(text)
+        if text in inflight:
+            wait_futures[text] = inflight[text]
+        else:
+            fut = loop.create_future()
+            inflight[text] = fut
+            owner_futures[text] = fut
+            owner_rules.append(r)
+
+    if owner_rules:
+        try:
+            llm_results = await _call_llm_compile(owner_rules)
+            for r in owner_rules:
+                rid = r["id"]
+                text = r["text"]
+                llm_item = llm_results.get(rid) if llm_results else None
+                if llm_item is not None and _validate_compiled_dict(llm_item):
+                    _TEXT_CACHE[text] = llm_item
+                    resolved_by_text[text] = llm_item
+                    owner_futures[text].set_result((llm_item, None))
+                else:
+                    try:
+                        fb_item = _compile_rule_deterministic(rid, text)
+                        if not _validate_compiled_dict(fb_item):
+                            raise CompilationError(f"Invalid compiled AST for {rid}")
+                        # Do NOT store fallback AST into _TEXT_CACHE (prevents permanent cache poisoning!)
+                        resolved_by_text[text] = fb_item
+                        owner_futures[text].set_result((fb_item, None))
+                    except BaseException as exc:
+                        if not owner_futures[text].done():
+                            owner_futures[text].set_result((None, exc))
+                        raise
+        except BaseException as exc:
+            for text, fut in owner_futures.items():
+                if not fut.done():
+                    fut.set_result((None, exc))
+            raise
+        finally:
+            for text in owner_futures:
+                inflight.pop(text, None)
+
+    for text, fut in wait_futures.items():
+        item, err = await asyncio.shield(fut) if not fut.done() else fut.result()
+        if err is not None:
+            raise err
+        resolved_by_text[text] = item
 
     compiled_rules: list[CompiledRule] = []
     for r in raw_rules:
