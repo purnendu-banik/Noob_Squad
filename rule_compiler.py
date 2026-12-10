@@ -111,6 +111,8 @@ _FACT_ALIASES = {
     "f.amount_pct_of_monthly_avg": "txn.amount_pct_of_monthly_avg",
     "f.senders_to_cp_60m_excl": "f.payers_60m",
     "unknown.senders_to_cp_60m_excl": "f.payers_60m",
+    "f.senders_60m": "f.payers_60m",
+    "unknown.senders_60m": "f.payers_60m",
     "f.cp_senders_60m_excl": "f.payers_60m",
     "f.cp_senders_60m": "f.senders_to_cp_60m",
     "f.cp_senders_15m": "f.senders_15m",
