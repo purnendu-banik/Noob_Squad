@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from session_manager import SessionManager
 from validator import ValidationError
 
-load_dotenv()
+load_dotenv(encoding="utf-8-sig", override=False)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("night-watch")

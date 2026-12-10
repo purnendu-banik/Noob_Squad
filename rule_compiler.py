@@ -2,145 +2,131 @@
 
 Priority order:
 1. Exact in-memory cache by rule text (0 ms for repeated rules across nights)
-2. Fast LLM compiler (Gemini / Groq / OpenAI / OpenRouter — auto-detected from env)
-3. Deterministic §1.7 fallback parser (zero-dependency safety net)
+2. Fast LLM compiler (Groq primary + instant fallback -> Gemini -> OpenAI -> OpenRouter)
+3. Expanded deterministic §1.7 fallback parser (zero-dependency safety net)
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from typing import Any, Optional
 
 import httpx
 
-from keywords import DECISIONS, FRAUD_REASONS
+from keywords import ALL_KEYWORDS, DECISIONS, FRAUD_REASONS, VALID_EVENT_FIELDS
 from rule_engine import CompiledRule, CompiledRuleset, build_compiled_ruleset
+
+logger = logging.getLogger("night-watch.compiler")
 
 VALID_OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
 
 # Cache compiled (when, decision, reason, freeze, stop) by exact English rule text
 _TEXT_CACHE: dict[str, dict[str, Any]] = {}
 
-SYSTEM_PROMPT = """You are an exact compiler for Byte City Bank's Night Watch Rule Language.
-Convert each natural English fraud rule into a STRICT JSON object matching this exact schema:
-{
-  "rules": [
-    {
-      "id": "<same id from input>",
-      "when": <condition>,
-      "then": { "decision": "APPROVE"|"HOLD"|"DECLINE", "reason": "<reason>", "freeze": true|false },
-      "stop": true|false
-    }
-  ]
-}
+SYSTEM_PROMPT = """Compile Byte City Bank spoken-English fraud rules into STRICT JSON:
+{"rules":[{"id":"<id>","when":<cond>,"then":{"decision":"APPROVE"|"HOLD"|"DECLINE","reason":"<reason>","freeze":true|false},"stop":true|false}]}
 
-CONDITION GRAMMAR (recursive, max 5 levels):
-- Leaf: { "fact": "<keyword>", "op": "<op>", "value": <json_value> }
-- Group ALL: { "all": [ <condition>, ... ] }
-- Group ANY: { "any": [ <condition>, ... ] }
-- Negation: { "not": <condition> }
+CONDITIONS (max 5 levels):
+- {"fact":"<keyword>","op":"<op>","value":<val>} | {"all":[...]} | {"any":[...]} | {"not":<cond>}
+- Operators: eq, neq ("is not equal to"/"is something other than"), gt ("more than"), gte ("X or more"/"at least X"), lt ("less than"), lte ("X or less"/"no more than X"/"X ago or less"), in ("is one of"), not_in ("is none of", ALWAYS array even for 1 item like ["BD"]), contains_any ("contains any of these, ignoring case", array of strings), is_missing ("is missing or null", value:null).
+- Reasons: ACCOUNT_TAKEOVER, MULE_ACTIVITY, SOCIAL_ENGINEERING_SCAM, CARD_TESTING, DORMANT_REACTIVATION, NONE ("no fraud reason").
+- Outcomes: approve->APPROVE, hold->HOLD, decline->DECLINE; "freeze the account"->freeze:true (DECLINE only, else false); "don't check any further rules"->stop:true, "keep checking the rest"->stop:false.
+- STRICT RULES:
+  * NEVER simplify "not"! "it is not the case that X" MUST be {"not": <X>} literally (do NOT turn not(neq) into eq!).
+  * Strict JSON types: true/false, ints (50000), strings. If text names a mismatched type ("the number 1", 'the string "7000"'), emit that exact literal type.
+  * Empty list: "one of an empty list of values" -> op:"in", value:[]. Empty group: "all of an empty list" -> {"all":[]}; "any of an empty list" -> {"any":[]}.
+  * Enums: elderly->"ELDERLY", aged 60 or more->"60+", point of sale->"POS", online->"ONLINE", transfer->"TRANSFER", MFS cash-out->"MFS_CASHOUT", card payment->"CARD_TXN", bill payment->"BILL_PAY", incoming remittance->"REMITTANCE_IN".
 
-OPERATORS (ONLY these 10):
-- "eq", "neq" (exact match; "is not equal to" / "is something other than" is neq)
-- "gt" ("more than X"), "gte" ("X or more", "at least X"), "lt" ("less than X"), "lte" ("X or less", "no more than X")
-- "in" ("is one of"), "not_in" ("is none of", even for 1 element!), value is JSON array
-- "contains_any" ("contains any of these, ignoring case"), value is array of strings
-- "is_missing" ("is missing or null"), set "value": null
+EXACT KEYWORD TABLE (use ONLY these exact strings):
+Event fields (MUST start with "event."):
+event.type, event.amount, event.account_id, event.customer.id, event.customer.segment, event.customer.age_band, event.customer.account_age_days, event.customer.last_active_days, event.customer.avg_monthly_out, event.customer.home_geo, event.geo, event.device_id, event.rail, event.memo, event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen, event.agent_id, event.card_id, event.merchant.id, event.merchant.category, event.merchant.country, event.entry_mode, event.biller_category, event.source, event.source_country, event.success, event.old_device_id, event.new_device_id, event.method, event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, event.ref_seq, event.verdict.
 
-REASONS (ONLY these 6):
-ACCOUNT_TAKEOVER, MULE_ACTIVITY, SOCIAL_ENGINEERING_SCAM, CARD_TESTING, DORMANT_REACTIVATION, NONE
-
-OUTCOME RULES:
-- "approve" -> APPROVE, "hold" -> HOLD, "decline" -> DECLINE
-- "freeze the account" -> freeze: true (only on DECLINE; otherwise freeze: false)
-- "don't check any further rules" -> stop: true; "keep checking the rest" -> stop: false
-
-TYPES ARE STRICT:
-- Booleans are true/false, numbers are integers (e.g. 50000), strings in quotes.
-- If text explicitly names a mismatched type like "the number 1" or "the string \"7000\"", emit that exact literal type!
-- Empty list "one of an empty list of values" -> {"fact": ..., "op": "in", "value": []}.
-- Empty group "all of an empty list of conditions" -> {"all": []}; "any of an empty list" -> {"any": []}.
-
-COMPLETE KEYWORD TABLE (use ONLY these exact strings; if the rule mentions a concept NOT in this table, use "unknown.<slug>" so it evaluates as missing):
-
-Event fields (event.<path>):
-- event.type (LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT)
-- event.amount, event.account_id, event.customer.id
-- event.customer.segment (STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL)
-- event.customer.age_band (18-25, 26-35, 36-45, 46-59, 60+)
-- event.customer.account_age_days, event.customer.last_active_days, event.customer.avg_monthly_out, event.customer.home_geo
-- event.geo, event.device_id, event.rail (NPSB, BEFTN, RTGS, INTERNAL), event.memo
-- event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen
-- event.agent_id, event.card_id, event.merchant.id, event.merchant.category, event.merchant.country
-- event.entry_mode (ONLINE, POS), event.biller_category, event.source, event.source_country
-- event.success, event.old_device_id, event.new_device_id, event.method
-- event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, event.ref_seq, event.verdict
-
-Built-in facts:
-- account.balance (available balance just before this event)
+Built-in facts (NO "event." prefix):
+- account.balance (available balance before event)
 - txn.hour (Dhaka hour 0-23)
-- txn.geo_is_home (geo equals customer.home_geo)
-- txn.amount_pct_of_monthly_avg (floor(amount*100/max(1, avg_monthly_out)))
-- counterparty.is_new (transfer to a payee never paid before / first_seen is null -> boolean true/false)
+- txn.geo_is_home (event geo equals home_geo, bool)
+- txn.amount_pct_of_monthly_avg (amount % of monthly outgoing avg)
+- counterparty.is_new (transfer to payee never paid before / first_seen is null, bool)
 - counterparty.first_seen_days (days since customer first paid this payee)
-- counterparty.confirmed_fraud (analysts confirmed this payee as fraudster -> boolean)
-- counterparty.mins_since_beneficiary_add (minutes since customer last added this payee as beneficiary)
+- counterparty.confirmed_fraud (analysts confirmed payee as fraudster, bool)
+- counterparty.mins_since_beneficiary_add (minutes since customer added this payee as beneficiary)
 
-Features (f.<name>) — PAY STRICT ATTENTION TO WINDOW, ENTITY, AND INCLUDE_CURRENT:
-- f.agents_90m: distinct event.agent_id in MFS_CASHOUT of same account in 90m (incl current)
-- f.bills_20m: count BILL_PAY of same account in 20m (excl current)
-- f.card_cnt_5m: count CARD_TXN of same card in 5m (excl)
-- f.card_count_10m: count CARD_TXN of same card in 10m (excl)
-- f.card_txn_15m: count CARD_TXN of same card in 15m (excl)
-- f.card_30m: count CARD_TXN of same card in 30m (excl)
-- f.card_max_30m: max amount CARD_TXN of same card in 30m (excl)
-- f.card_max_120m: max amount CARD_TXN of same card in 120m (incl current)
-- f.small_card_10m: count CARD_TXN of same card with amount <= 100 in 10m (excl)
-- f.cashouts_10m: count MFS_CASHOUT of same account in 10m (excl)
-- f.cash_max_45m: max amount MFS_CASHOUT of same account in 45m (excl)
-- f.cash_count_60m: count MFS_CASHOUT of same customer in 60m (excl)
-- f.cp_senders_30m: distinct account_id in TRANSFER of same payee in 30m (incl current)
-- f.senders_15m: distinct account_id in TRANSFER of same payee in 15m (incl current)
-- f.payers_60m: distinct account_id in TRANSFER of same payee in 60m (excl current)
-- f.senders_to_cp_60m: distinct account_id in TRANSFER of same payee in 60m (incl current)
-- f.cust_amt_60m: sum amount over TRANSFER/LOGIN of same customer in 60m (excl)
-- f.dev_big_60m: count TRANSFER/MFS_CASHOUT of same device with amount >= 10000 in 60m (excl)
-- f.dev_fail_30m: count failed LOGIN of same device in 30m (excl)
-- f.dev_people_60m: distinct customer.id in LOGIN/TRANSFER of same device in 60m (excl)
-- f.devices_60m: distinct device_id in LOGIN of same customer in 60m (excl)
-- f.failed_25m: count failed LOGIN of same customer in 25m (excl)
-- f.failed_logins_20m, f.failed_logins_30m, f.failed_logins_45m, f.failed_logins_60m: count failed LOGIN of same customer in N mins (excl)
-- f.last_memo: memo of latest earlier TRANSFER of same account
-- f.last_out_memo: memo of latest earlier TRANSFER/MFS_CASHOUT of same account
-- f.last_reset_method: method of latest earlier PASSWORD_RESET of same customer
-- f.new_device: new_device_id of latest earlier DEVICE_CHANGE of same customer
-- f.mins_since_device_change: mins since latest DEVICE_CHANGE of same customer
-- f.mins_since_fail: mins since latest failed LOGIN of same customer
-- f.mins_since_login: mins since latest successful LOGIN of same customer
-- f.mins_since_out: mins since latest outgoing payment (TRANSFER/MFS_CASHOUT/CARD_TXN/BILL_PAY) of same account
-- f.mins_since_reset: mins since latest PASSWORD_RESET of same customer
-- f.mins_since_sim_swap: mins since latest SIM_SWAP of same customer
-- f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m, f.out_cnt_60m: count outgoing payments of same account in N mins (excl)
-- f.out_sum_15m, f.out_sum_30m, f.out_sum_60m, f.out_sum_90m: sum amount of outgoing payments of same account in N mins (excl)
-- f.out_sum_30m_inc: sum amount of outgoing payments of same account in 30m (incl current)
-- f.out_new_sum_90m: sum amount of TRANSFER to new payee (first_seen null) of same account in 90m (excl)
-- f.tr_max_60m: max amount of TRANSFER of same account in 60m (excl)
+Time-since & latest-event features (NO fixed window — any "X minutes ago or less" uses these!):
+- f.mins_since_sim_swap (minutes since customer's latest SIM swap)
+- f.mins_since_device_change (minutes since customer's latest device change)
+- f.mins_since_reset (minutes since customer's latest password reset)
+- f.mins_since_fail (minutes since customer's latest failed login)
+- f.mins_since_login (minutes since customer's latest successful login)
+- f.mins_since_out (minutes since account's latest outgoing payment)
+- f.last_memo (memo of latest earlier TRANSFER of same account)
+- f.last_out_memo (memo of latest earlier TRANSFER or MFS_CASHOUT of same account)
+- f.last_reset_method (method of latest earlier PASSWORD_RESET of same customer)
+- f.new_device (new_device_id of latest earlier DEVICE_CHANGE of same customer)
 
-Return ONLY valid JSON. No markdown fences, no commentary.
-"""
+Windowed features (MATCH WINDOW, ENTITY, AND INCL/EXCL CURRENT EXACTLY):
+- Card (same card_id): f.card_cnt_5m (5m cnt), f.card_count_10m (10m all cnt), f.small_card_10m (10m cnt amount<=100), f.card_txn_15m (15m cnt), f.card_30m (30m cnt), f.card_max_30m (30m max excl), f.card_max_120m (120m max INCL current).
+- MFS cash-out: f.cashouts_10m (10m MFS cash-out count same account), f.cash_max_45m (45m MFS cash-out max amount same account), f.cash_count_60m (60m MFS cash-out count same customer), f.agents_90m (90m distinct agent_id same account INCL current).
+- Distinct senders to same payee (TRANSFER): f.senders_15m (15m INCL), f.cp_senders_30m (30m INCL), f.payers_60m (60m EXCL current — NEVER invent _excl!), f.senders_to_cp_60m (60m INCL current).
+- Failed logins: f.failed_logins_20m, f.failed_25m (25m!), f.failed_logins_30m, f.failed_logins_45m, f.failed_logins_60m (same customer); f.dev_fail_30m (30m same device).
+- Outgoing payments (4 kinds, same account): count f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m, f.out_cnt_60m (60m!); sum excl f.out_sum_15m, f.out_sum_30m, f.out_sum_60m, f.out_sum_90m; sum INCL f.out_sum_30m_inc; new-payee transfers sum f.out_new_sum_90m (90m); max transfer f.tr_max_60m (60m).
+- Other: f.bills_20m (20m BILL_PAY cnt same account), f.cust_amt_60m (60m sum TRANSFER/LOGIN same customer), f.dev_big_60m (60m cnt TRANSFER/MFS_CASHOUT >=10000 same device), f.dev_people_60m (60m distinct customer.id LOGIN/TRANSFER same device), f.devices_60m (60m distinct device_id LOGIN same customer).
+- ONLY if a concept or fixed window truly does NOT exist above (e.g. "risk score", "failed logins in 10 minutes"), emit "unknown.<slug>".
+
+Return ONLY valid JSON."""
 
 
 class CompilationError(Exception):
     pass
 
 
+_FACT_ALIASES = {
+    "f.card_count_5m": "f.card_cnt_5m",
+    "f.card_cnt_10m": "f.card_count_10m",
+    "f.card_count_15m": "f.card_txn_15m",
+    "f.card_cnt_15m": "f.card_txn_15m",
+    "f.card_count_30m": "f.card_30m",
+    "f.card_cnt_30m": "f.card_30m",
+    "f.failed_logins_25m": "f.failed_25m",
+    "f.out_count_60m": "f.out_cnt_60m",
+    "f.out_cnt_10m": "f.out_count_10m",
+    "f.out_cnt_15m": "f.out_count_15m",
+    "f.out_cnt_20m": "f.out_count_20m",
+    "f.out_cnt_25m": "f.out_count_25m",
+    "f.out_cnt_30m": "f.out_count_30m",
+    "f.mins_since_beneficiary_add": "counterparty.mins_since_beneficiary_add",
+    "f.is_new": "counterparty.is_new",
+    "f.confirmed_fraud": "counterparty.confirmed_fraud",
+    "f.first_seen_days": "counterparty.first_seen_days",
+    "f.balance": "account.balance",
+    "f.hour": "txn.hour",
+    "f.geo_is_home": "txn.geo_is_home",
+    "f.amount_pct_of_monthly_avg": "txn.amount_pct_of_monthly_avg",
+    "f.senders_to_cp_60m_excl": "f.payers_60m",
+    "f.cp_senders_60m_excl": "f.payers_60m",
+    "f.cp_senders_60m": "f.senders_to_cp_60m",
+    "f.cp_senders_15m": "f.senders_15m",
+    "f.cashouts_60m": "f.cash_count_60m",
+    "unknown.cashouts_60m": "f.cash_count_60m",
+}
+
+
 def _validate_condition(cond: Any, depth: int = 0) -> bool:
     if depth > 8 or not isinstance(cond, dict):
         return False
     if "fact" in cond:
-        return isinstance(cond["fact"], str) and cond.get("op") in VALID_OPS
+        fact = cond["fact"]
+        if not isinstance(fact, str) or len(fact) == 0 or cond.get("op") not in VALID_OPS:
+            return False
+        if fact in _FACT_ALIASES:
+            fact = _FACT_ALIASES[fact]
+            cond["fact"] = fact
+        elif fact not in ALL_KEYWORDS and f"event.{fact}" in VALID_EVENT_FIELDS:
+            fact = f"event.{fact}"
+            cond["fact"] = fact
+        return True
     if "all" in cond:
         return isinstance(cond["all"], list) and all(_validate_condition(c, depth + 1) for c in cond["all"])
     if "any" in cond:
@@ -178,94 +164,7 @@ def _strip_json_fences(raw: str) -> str:
     return s.strip()
 
 
-async def _call_llm_compile(uncached_rules: list[dict]) -> Optional[dict[str, dict[str, Any]]]:
-    """Call configured LLM provider to compile a batch of rules in one fast HTTP request."""
-    timeout_sec = float(os.getenv("LLM_TIMEOUT_SEC", "5.5"))
-    user_payload = json.dumps(
-        [{"id": r["id"], "text": r["text"]} for r in uncached_rules],
-        ensure_ascii=False,
-    )
-
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-
-    raw_text: Optional[str] = None
-
-    async with httpx.AsyncClient(timeout=timeout_sec) as client:
-        if gemini_key:
-            model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
-            body = {
-                "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
-                "generationConfig": {
-                    "temperature": 0.0,
-                    "responseMimeType": "application/json",
-                },
-            }
-            resp = await client.post(url, json=body)
-            resp.raise_for_status()
-            data = resp.json()
-            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-
-        elif groq_key:
-            model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-            resp = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {groq_key}"},
-                json={
-                    "model": model,
-                    "temperature": 0.0,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": user_payload},
-                    ],
-                },
-            )
-            resp.raise_for_status()
-            raw_text = resp.json()["choices"][0]["message"]["content"]
-
-        elif openai_key:
-            model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-            resp = await client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {openai_key}"},
-                json={
-                    "model": model,
-                    "temperature": 0.0,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": user_payload},
-                    ],
-                },
-            )
-            resp.raise_for_status()
-            raw_text = resp.json()["choices"][0]["message"]["content"]
-
-        elif openrouter_key:
-            model = os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash")
-            resp = await client.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={"Authorization": f"Bearer {openrouter_key}"},
-                json={
-                    "model": model,
-                    "temperature": 0.0,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": user_payload},
-                    ],
-                },
-            )
-            resp.raise_for_status()
-            raw_text = resp.json()["choices"][0]["message"]["content"]
-        else:
-            return None
-
+def _parse_llm_rules_json(raw_text: Optional[str]) -> Optional[dict[str, dict[str, Any]]]:
     if not raw_text:
         return None
     parsed = json.loads(_strip_json_fences(raw_text))
@@ -277,6 +176,140 @@ async def _call_llm_compile(uncached_rules: list[dict]) -> Optional[dict[str, di
         if isinstance(item, dict) and isinstance(item.get("id"), str) and _validate_compiled_dict(item):
             by_id[item["id"]] = item
     return by_id
+
+
+async def _call_openai_compat(
+    url: str,
+    api_key: str,
+    model: str,
+    user_payload: str,
+    timeout_sec: float,
+    extra_body: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, dict[str, Any]]]:
+    body: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_payload},
+        ],
+    }
+    if extra_body:
+        body.update(extra_body)
+    async with httpx.AsyncClient(timeout=timeout_sec) as client:
+        resp = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {api_key}"},
+            json=body,
+        )
+        if resp.status_code == 401:
+            logger.error("LLM provider %s returned 401 Unauthorized (check API key!)", url)
+        resp.raise_for_status()
+        raw_text = resp.json()["choices"][0]["message"]["content"]
+        return _parse_llm_rules_json(raw_text)
+
+
+async def _call_llm_compile_chunk(chunk_rules: list[dict]) -> Optional[dict[str, dict[str, Any]]]:
+    """Compile a single chunk (<= 6 rules) via configured LLM provider(s)."""
+    user_payload = json.dumps(
+        [{"id": r["id"], "text": r["text"]} for r in chunk_rules],
+        ensure_ascii=False,
+    )
+
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+
+    # 1. Groq (3-model separate-bucket chain; qwen3.8-27b first for speed + exact AST fidelity)
+    if groq_key:
+        primary_model = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+        chain = [
+            (primary_model, 4.5, {"reasoning_effort": "low"} if primary_model.startswith("openai/gpt-oss") else {}),
+            ("openai/gpt-oss-120b", 4.5, {"reasoning_effort": "low"}),
+            ("openai/gpt-oss-20b", 3.5, {"reasoning_effort": "low"}),
+        ]
+        for model, t_sec, extra in chain:
+            try:
+                res = await _call_openai_compat(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    groq_key,
+                    model,
+                    user_payload,
+                    t_sec,
+                    extra_body=extra,
+                )
+                if res:
+                    return res
+            except Exception as exc:
+                logger.warning("Groq model %s failed (%s); trying next fallback", model, exc)
+
+    # 2. Gemini
+    if gemini_key:
+        try:
+            model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+            timeout_sec = float(os.getenv("LLM_TIMEOUT_SEC", "4.0"))
+            async with httpx.AsyncClient(timeout=timeout_sec) as client:
+                resp = await client.post(
+                    url,
+                    json={
+                        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                        "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
+                        "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+                    },
+                )
+                resp.raise_for_status()
+                raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                res = _parse_llm_rules_json(raw_text)
+                if res:
+                    return res
+        except Exception as exc:
+            logger.warning("Gemini compile failed: %s", exc)
+
+    # 3. OpenAI
+    if openai_key:
+        try:
+            res = await _call_openai_compat(
+                "https://api.openai.com/v1/chat/completions",
+                openai_key,
+                os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+                user_payload,
+                4.0,
+            )
+            if res:
+                return res
+        except Exception as exc:
+            logger.warning("OpenAI compile failed: %s", exc)
+
+    # 4. OpenRouter
+    if openrouter_key:
+        try:
+            res = await _call_openai_compat(
+                "https://openrouter.ai/api/v1/chat/completions",
+                openrouter_key,
+                os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash"),
+                user_payload,
+                4.0,
+            )
+            if res:
+                return res
+        except Exception as exc:
+            logger.warning("OpenRouter compile failed: %s", exc)
+
+    return None
+
+
+async def _call_llm_compile(uncached_rules: list[dict]) -> Optional[dict[str, dict[str, Any]]]:
+    """Chunk uncached rules (<= 6 per batch) to stay well within Groq TPM limits."""
+    combined_by_id: dict[str, dict[str, Any]] = {}
+    chunks = [uncached_rules[i : i + 6] for i in range(0, len(uncached_rules), 6)]
+    for chunk in chunks:
+        chunk_res = await _call_llm_compile_chunk(chunk)
+        if chunk_res:
+            combined_by_id.update(chunk_res)
+    return combined_by_id or None
 
 
 def _parse_outcome_deterministic(text: str) -> tuple[str, str, bool, bool]:
@@ -310,13 +343,14 @@ def _parse_outcome_deterministic(text: str) -> tuple[str, str, bool, bool]:
 
 def _extract_op_and_num(clause: str) -> Optional[tuple[str, int]]:
     patterns = [
-        (r"(-?\d+)\s*(?:taka|minutes|days|times)?\s*or\s+more", "gte"),
+        (r"(-?\d+)\s*(?:taka|minutes|days|times|percent|%)?\s*or\s+more", "gte"),
         (r"at\s+least\s+(-?\d+)", "gte"),
-        (r"(-?\d+)\s*(?:taka|minutes|days|times)?\s*ago\s+or\s+less", "lte"),
-        (r"(-?\d+)\s*(?:taka|minutes|days|times)?\s*or\s+less", "lte"),
+        (r"(-?\d+)\s*(?:taka|minutes|days|times|percent|%)?\s*ago\s+or\s+less", "lte"),
+        (r"(-?\d+)\s*(?:taka|minutes|days|times|percent|%)?\s*or\s+less", "lte"),
         (r"no\s+more\s+than\s+(-?\d+)", "lte"),
         (r"more\s+than\s+(-?\d+)", "gt"),
         (r"less\s+than\s+(-?\d+)", "lt"),
+        (r"equals?\s+(-?\d+)", "eq"),
     ]
     low = clause.lower()
     for pat, op in patterns:
@@ -327,22 +361,49 @@ def _extract_op_and_num(clause: str) -> Optional[tuple[str, int]]:
 
 
 def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
-    """Deterministic fallback parser covering §1.7 conventions & Night 0 patterns."""
+    """Expanded §1.7 deterministic fallback parser for offline/rate-limit resilience."""
     decision, reason, freeze, stop = _parse_outcome_deterministic(text)
     low = text.lower()
-
     leaves: list[dict] = []
 
-    # SIM swap minutes
+    if "all of an empty list of conditions" in low:
+        return {
+            "id": rule_id,
+            "when": {"all": []},
+            "then": {"decision": decision, "reason": reason, "freeze": freeze},
+            "stop": stop,
+        }
+
+    # Built-ins & customer profile
     m_sim = re.search(r"sim\s+(?:was\s+swapped|swap\s+was)\s+([^,.;]+)", low)
     if m_sim:
         op_num = _extract_op_and_num(m_sim.group(1))
         if op_num:
             leaves.append({"fact": "f.mins_since_sim_swap", "op": op_num[0], "value": op_num[1]})
 
-    # New payee transfer
+    m_rst = re.search(r"password\s+(?:was\s+reset|reset\s+was)\s+([^,.;]+)", low)
+    if m_rst:
+        op_num = _extract_op_and_num(m_rst.group(1))
+        if op_num:
+            leaves.append({"fact": "f.mins_since_reset", "op": op_num[0], "value": op_num[1]})
+
+    m_dev = re.search(r"device\s+(?:was\s+changed|change\s+was)\s+([^,.;]+)", low)
+    if m_dev:
+        op_num = _extract_op_and_num(m_dev.group(1))
+        if op_num:
+            leaves.append({"fact": "f.mins_since_device_change", "op": op_num[0], "value": op_num[1]})
+
     if "transfer to a payee" in low and ("never paid before" in low or "has never paid" in low):
         leaves.append({"fact": "counterparty.is_new", "op": "eq", "value": True})
+
+    if "confirmed" in low and "fraudster" in low:
+        leaves.append({"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True})
+
+    if "elderly customers" in low:
+        leaves.append({"fact": "event.customer.segment", "op": "eq", "value": "ELDERLY"})
+
+    if "aged 60 or more" in low:
+        leaves.append({"fact": "event.customer.age_band", "op": "eq", "value": "60+"})
 
     # Failed logins in N minutes
     m_fail = re.search(r"failed\s+to\s+log\s+in\s+([^,.;]+?)\s+in\s+the\s+(\d+)\s+minutes", low)
@@ -350,15 +411,33 @@ def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
         op_num = _extract_op_and_num(m_fail.group(1))
         win = int(m_fail.group(2))
         if op_num:
-            fname = "f.failed_25m" if win == 25 else f"f.failed_logins_{win}m"
+            if win == 25:
+                fname = "f.failed_25m"
+            elif win in (20, 30, 45, 60):
+                fname = f"f.failed_logins_{win}m"
+            else:
+                fname = f"unknown.failed_logins_{win}m"
+            leaves.append({"fact": fname, "op": op_num[0], "value": op_num[1]})
+
+    # Outgoing count
+    m_oc = re.search(r"made\s+([^,.;]+?)\s+outgoing\s+payment.+?in\s+the\s+(\d+)\s+minutes", low)
+    if m_oc:
+        op_num = _extract_op_and_num(m_oc.group(1))
+        w = int(m_oc.group(2))
+        if op_num:
+            if w == 60:
+                fname = "f.out_cnt_60m"
+            elif w in (10, 15, 20, 25, 30):
+                fname = f"f.out_count_{w}m"
+            else:
+                fname = f"unknown.out_count_{w}m"
             leaves.append({"fact": fname, "op": op_num[0], "value": op_num[1]})
 
     # Either amount OR outgoing payments in N minutes
     m_either = re.search(r"either\s+(.+?)\s+or\s+(.+?)(?:,\s*then|\.)", low)
     if m_either:
         any_children: list[dict] = []
-        part_a, part_b = m_either.group(1), m_either.group(2)
-        for part in (part_a, part_b):
+        for part in (m_either.group(1), m_either.group(2)):
             if "amount" in part:
                 op_num = _extract_op_and_num(part)
                 if op_num:
@@ -372,6 +451,20 @@ def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
                     any_children.append({"fact": fname, "op": op_num[0], "value": op_num[1]})
         if any_children:
             leaves.append({"any": any_children})
+
+    # Plain amount rule if not in either-or
+    if not m_either:
+        m_amt = re.search(r"(?:the\s+)?amount\s+is\s+([^,.;]+)", low)
+        if m_amt:
+            op_num = _extract_op_and_num(m_amt.group(1))
+            if op_num:
+                leaves.append({"fact": "event.amount", "op": op_num[0], "value": op_num[1]})
+
+    # Memo contains_any
+    m_memo = re.search(r"memo\s+contains\s+any\s+of\s+these,\s*ignoring\s+case:\s*([^.;]+)", text, re.IGNORECASE)
+    if m_memo:
+        quoted = re.findall(r'"([^"]*)"', m_memo.group(1))
+        leaves.append({"fact": "event.memo", "op": "contains_any", "value": quoted})
 
     if not leaves:
         raise CompilationError(f"Deterministic fallback could not compile rule {rule_id}")
@@ -400,11 +493,7 @@ async def compile_ruleset(raw_ruleset: dict) -> CompiledRuleset:
     ]
 
     if uncached:
-        llm_results: Optional[dict[str, dict[str, Any]]] = None
-        try:
-            llm_results = await _call_llm_compile(uncached)
-        except Exception:
-            llm_results = None
+        llm_results = await _call_llm_compile(uncached)
 
         for r in uncached:
             rid = r["id"]
