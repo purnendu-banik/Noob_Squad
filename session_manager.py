@@ -177,7 +177,7 @@ class SessionManager:
         loop = asyncio.get_running_loop()
         my_future: Optional[asyncio.Future] = None
 
-        # Check duplicate / mismatch / stale / in-flight FIRST before wasting LLM compilation!
+        # Return idempotent, mismatch, or stale results before invoking rule compilation.
         async with session.cond:
             if seq in session.processed:
                 stored_canon, stored_status, stored_body = session.processed[seq]
@@ -204,7 +204,7 @@ class SessionManager:
 
         assert my_future is not None
         try:
-            # Pre-compile RULES_UPDATE outside the session lock (only for genuinely new valid seq!)
+            # Compile RULES_UPDATE outside the session lock.
             precompiled_rules: Optional[CompiledRuleset] = None
             rules_compile_failed = False
             if ev_type == "RULES_UPDATE":
@@ -217,11 +217,11 @@ class SessionManager:
                 gap_sec = session.gap_timeout_ms / 1000.0
                 while seq > session.next_seq:
                     cur_gap = session.next_seq
-                    # If cur_gap is already in-flight (e.g., RULES_UPDATE compiling), never skip it!
+                    # Do not expire a gap while its request is already compiling.
                     if cur_gap in session.in_flight:
                         await session.cond.wait()
                         continue
-                    # Per-gap deadline so a 2nd missing gap always gets its own full gap_timeout_ms!
+                    # Track one independent deadline per missing sequence gap.
                     gap_deadline = session.gap_deadlines.setdefault(cur_gap, time.monotonic() + gap_sec)
                     remaining = gap_deadline - time.monotonic()
                     if remaining <= 0:
@@ -317,7 +317,7 @@ class SessionManager:
             session.history.append((payload, ts_dt))
             return 200, plain_ack()
 
-        # ===== MONEY EVENTS (Section 10.2 Decision Pipeline) =====
+        # Money event pipeline (Section 10.2)
         account_id = payload["account_id"]
         amount = payload["amount"]
 

@@ -436,3 +436,35 @@ def test_concurrent_inflight_compile_deduplication():
     finally:
         rule_compiler._TEXT_CACHE.pop(unique_text, None)
 
+
+def test_freeze_guard_rejects_implicit_llm_freeze():
+    """LLM hallucinating freeze=True on a plain DECLINE without 'freeze' in rule text must be clamped to False."""
+    import asyncio
+    from unittest.mock import patch
+    import rule_compiler
+
+    plain_decline = "If amount is 8888 or more, decline with reason ACCOUNT_TAKEOVER and don't check any further rules."
+    rule_compiler._TEXT_CACHE.pop(plain_decline, None)
+
+    async def hallucinating_llm(rules):
+        return {
+            r["id"]: {
+                "when": {"fact": "event.amount", "op": "gte", "value": 8888},
+                "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": True},
+                "stop": True,
+            }
+            for r in rules
+        }
+
+    try:
+        with patch.object(rule_compiler, "_call_llm_compile", side_effect=hallucinating_llm):
+            cs = asyncio.run(rule_compiler.compile_ruleset({
+                "version": "1",
+                "default": {"decision": "APPROVE", "reason": "NONE"},
+                "rules": [{"id": "R-NOFRZ", "priority": 1, "enabled": True, "text": plain_decline}],
+            }))
+        assert cs.rules[0].decision == "DECLINE"
+        assert cs.rules[0].freeze is False
+    finally:
+        rule_compiler._TEXT_CACHE.pop(plain_decline, None)
+

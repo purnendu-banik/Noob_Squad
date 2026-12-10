@@ -16,7 +16,7 @@
 ## Architecture Overview
 - `main.py` — FastAPI service exposing `GET /health` and `POST /decide` with strict JSON parsing.
 - `validator.py` — Strict schema validation returning exact `400` error codes (`MALFORMED_JSON`, `MISSING_FIELD`, `INVALID_FIELD`, `UNKNOWN_TYPE`, `UNKNOWN_SESSION`, `UNKNOWN_ACCOUNT`).
-- `keywords.py` — Declarative Night Watch Keyword Table (all 15 event types, event fields, 8 built-in facts, and all 48 history features).
+- `keywords.py` — Declarative Night Watch Keyword Table (all 15 event types, 36 event fields, 8 built-in facts, and all 49 history features).
 - `features.py` — Exact computation of built-in facts and history features in `seq` order, inclusive `[t - W, t]` windows, Dhaka calendar days, and strict type-tagged distinct sets.
 - `rule_compiler.py` — Hybrid spoken-English rule compiler: in-memory rule-text cache -> 3-model Groq fallback chain (`qwen/qwen3.8-27b` -> `openai/gpt-oss-120b` -> `openai/gpt-oss-20b`) + optional Gemini/OpenAI fallback -> strict AST validator & keyword normalizer -> deterministic §1.7 fallback parser.
 - `rule_engine.py` — Exact evaluator implementing `(priority, id)` ordering, strict JSON typing (`bool != int`), Unicode NFC lowercase `contains_any`, missing-fact semantics (preserving literal `not`), `stop` flag, and graded `facts` reporting.

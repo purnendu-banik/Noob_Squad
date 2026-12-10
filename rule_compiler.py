@@ -38,7 +38,7 @@ CONDITIONS (max 5 levels):
 - {"fact":"<keyword>","op":"<op>","value":<val>} | {"all":[...]} | {"any":[...]} | {"not":<cond>}
 - Operators: eq, neq ("is not equal to"/"is something other than"), gt ("more than"), gte ("X or more"/"at least X"), lt ("less than"), lte ("X or less"/"no more than X"/"X ago or less"), in ("is one of"), not_in ("is none of", ALWAYS array even for 1 item like ["BD"]), contains_any ("contains any of these, ignoring case", array of strings), is_missing ("is missing or null", value:null).
 - Reasons: ACCOUNT_TAKEOVER, MULE_ACTIVITY, SOCIAL_ENGINEERING_SCAM, CARD_TESTING, DORMANT_REACTIVATION, NONE ("no fraud reason").
-- Outcomes: approve->APPROVE, hold->HOLD, decline->DECLINE; "freeze the account"->freeze:true (DECLINE only, else false); "don't check any further rules"->stop:true, "keep checking the rest"->stop:false.
+- Outcomes: approve->APPROVE, hold->HOLD, decline->DECLINE; default freeze:false (set freeze:true ONLY when text explicitly says "freeze the account", DECLINE only); "don't check any further rules"->stop:true, "keep checking the rest"->stop:false.
 - STRICT RULES:
   * NEVER simplify "not"! "it is not the case that X" MUST be {"not": <X>} literally (do NOT turn not(neq) into eq!).
   * Strict JSON types: true/false, ints (50000), strings. If text names a mismatched type ("the number 1", 'the string "7000"'), emit that exact literal type.
@@ -553,6 +553,9 @@ async def compile_ruleset(raw_ruleset: dict) -> CompiledRuleset:
                 text = r["text"]
                 llm_item = llm_results.get(rid) if llm_results else None
                 if llm_item is not None and _validate_compiled_dict(llm_item):
+                    unquoted_low = re.sub(r'"[^"]*"', '""', text).lower()
+                    if "freeze" not in unquoted_low or llm_item["then"]["decision"] != "DECLINE":
+                        llm_item["then"]["freeze"] = False
                     _TEXT_CACHE[text] = llm_item
                     resolved_by_text[text] = llm_item
                     owner_futures[text].set_result((llm_item, None))
