@@ -297,9 +297,11 @@ async def test_audit_fixes_multigap_ooo_seq1_and_cache_poisoning():
     """Verify: (1) SESSION_START seq!=1 -> 400, (2) 2nd OOO gap gets full gap_timeout_ms, (3) deterministic fallback never poisons _TEXT_CACHE."""
     from rule_compiler import CompilationError, _TEXT_CACHE, _compile_rule_deterministic
 
-    # 1. Deterministic fallback rejects unsupported negation & strips quoted "decline"
+    # 1. Rich deterministic fallback accurately preserves `not` wrapper & raises on truly unparseable rules
+    neg_fb = _compile_rule_deterministic("R-NEG", 'If it is not the case that amount is 100 or more, approve it with no fraud reason, and keep checking the rest.')
+    assert "not" in neg_fb["when"]
     with pytest.raises(CompilationError):
-        _compile_rule_deterministic("R-NEG", 'If it is not the case that amount is 100 or more, approve it with no fraud reason, and keep checking the rest.')
+        _compile_rule_deterministic("R-BAD", "Gibberish rule without valid decision or conditions.")
 
     # 2. Night 0 R-2 (R-ATO-02) deterministic fallback must NOT duplicate f.out_count_10m outside `any`
     r2_fb = _compile_rule_deterministic(

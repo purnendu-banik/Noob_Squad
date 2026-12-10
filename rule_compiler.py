@@ -20,6 +20,7 @@ from weakref import WeakKeyDictionary
 import httpx
 
 from keywords import ALL_KEYWORDS, DECISIONS, FRAUD_REASONS, VALID_EVENT_FIELDS
+from fallback_parser import RuleCompilationError as _FallbackParseError, parse_rule_deterministic
 from rule_engine import CompiledRule, CompiledRuleset, build_compiled_ruleset
 
 logger = logging.getLogger("night-watch.compiler")
@@ -133,10 +134,14 @@ def _normalize_fact_name(fact: str) -> str:
     if fact.startswith("unknown."):
         tail = fact[8:]
         candidates.extend([f"f.{tail}", tail])
-        if tail.endswith("_excl"):
-            candidates.extend([f"f.{tail[:-5]}", tail[:-5]])
-    elif fact.endswith("_excl"):
-        candidates.append(fact[:-5])
+        for suffix in ("_excl", "_earlier"):
+            if tail.endswith(suffix):
+                trimmed = tail[: -len(suffix)]
+                candidates.extend([f"f.{trimmed}", trimmed])
+    else:
+        for suffix in ("_excl", "_earlier"):
+            if fact.endswith(suffix):
+                candidates.append(fact[: -len(suffix)])
     for cand in candidates:
         if cand in _FACT_ALIASES:
             return _FACT_ALIASES[cand]
@@ -361,11 +366,11 @@ async def _call_llm_compile(uncached_rules: list[dict]) -> Optional[dict[str, di
 def _parse_outcome_deterministic(text: str) -> tuple[str, str, bool, bool]:
     # Strip double-quoted memo/string literals so words like "decline" inside quotes never false-match
     unquoted = re.sub(r'"[^"]*"', '""', text).lower()
-    if re.search(r"\bdecline\s+it\b", unquoted):
+    if re.search(r"\bdecline(?:\s+it|\s+with\b)?\b", unquoted):
         decision = "DECLINE"
-    elif re.search(r"\bhold\s+it\b", unquoted):
+    elif re.search(r"\bhold(?:\s+it|\s+with\b)?\b", unquoted):
         decision = "HOLD"
-    elif re.search(r"\bapprove\s+it\b", unquoted):
+    elif re.search(r"\bapprove(?:\s+it|\s+with\b)?\b", unquoted):
         decision = "APPROVE"
     else:
         raise CompilationError("Cannot determine decision")
@@ -373,10 +378,15 @@ def _parse_outcome_deterministic(text: str) -> tuple[str, str, bool, bool]:
     reason = "NONE"
     for phrase, code in [
         ("account takeover", "ACCOUNT_TAKEOVER"),
+        ("account_takeover", "ACCOUNT_TAKEOVER"),
         ("mule activity", "MULE_ACTIVITY"),
+        ("mule_activity", "MULE_ACTIVITY"),
         ("social engineering scam", "SOCIAL_ENGINEERING_SCAM"),
+        ("social_engineering_scam", "SOCIAL_ENGINEERING_SCAM"),
         ("card testing", "CARD_TESTING"),
+        ("card_testing", "CARD_TESTING"),
         ("dormant reactivation", "DORMANT_REACTIVATION"),
+        ("dormant_reactivation", "DORMANT_REACTIVATION"),
         ("no fraud reason", "NONE"),
     ]:
         if phrase in unquoted:
@@ -408,11 +418,17 @@ def _extract_op_and_num(clause: str) -> Optional[tuple[str, int]]:
 
 
 def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
-    """Conservative §1.7 deterministic fallback. Raises CompilationError rather than silently dropping unsupported logic."""
+    """Rich §1.7 deterministic emergency fallback (never poisoned into _TEXT_CACHE)."""
+    try:
+        parsed = parse_rule_deterministic(rule_id, text)
+        if _validate_compiled_dict(parsed):
+            return parsed
+    except _FallbackParseError:
+        pass
+
     decision, reason, freeze, stop = _parse_outcome_deterministic(text)
     unquoted_low = re.sub(r'"[^"]*"', '""', text).lower()
 
-    # Refuse to silently drop negation, list ops, neq, is_missing, or unsupported constructs
     for forbidden in (
         "it is not the case that",
         "is one of",
@@ -424,7 +440,7 @@ def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
         "equals the string",
     ):
         if forbidden in unquoted_low:
-            raise CompilationError(f"Unsupported construct '{forbidden}' in deterministic fallback for {rule_id}")
+            raise CompilationError(f"Unsupported construct '{forbidden}' in secondary fallback for {rule_id}")
 
     low = unquoted_low
     leaves: list[dict] = []
@@ -483,12 +499,15 @@ def _compile_rule_deterministic(rule_id: str, text: str) -> dict[str, Any]:
             op_num = _extract_op_and_num(m_oc.group(1))
             w = int(m_oc.group(2))
             if op_num:
-                if w == 60:
-                    fname = "f.out_cnt_60m"
-                elif w in (10, 15, 20, 25, 30):
-                    fname = f"f.out_count_{w}m"
-                else:
-                    fname = f"unknown.out_count_{w}m"
+                fname = "f.out_cnt_60m" if w == 60 else (f"f.out_count_{w}m" if w in (10, 15, 20, 25, 30) else f"unknown.out_count_{w}m")
+                leaves.append({"fact": fname, "op": op_num[0], "value": op_num[1]})
+
+        m_oc2 = re.search(r"outbound\s+count\s+in\s+(?:the\s+)?(\d+)\s+minutes\s+(?:is\s+)?([^,.;]+)", low)
+        if m_oc2:
+            w = int(m_oc2.group(1))
+            op_num = _extract_op_and_num(m_oc2.group(2))
+            if op_num:
+                fname = "f.out_cnt_60m" if w == 60 else (f"f.out_count_{w}m" if w in (10, 15, 20, 25, 30) else f"unknown.out_count_{w}m")
                 leaves.append({"fact": fname, "op": op_num[0], "value": op_num[1]})
 
         m_amt = re.search(r"(?:the\s+)?amount\s+is\s+([^,.;]+)", low)

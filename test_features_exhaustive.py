@@ -469,3 +469,33 @@ def test_freeze_guard_rejects_implicit_llm_freeze():
     finally:
         rule_compiler._TEXT_CACHE.pop(plain_decline, None)
 
+
+def test_offline_rich_fallback_without_any_llm_key():
+    """Even when all LLM APIs fail/429, rich deterministic fallback compiles not/in/not_in/neq/is_missing/contains_any in < 5ms."""
+    import asyncio
+    from unittest.mock import patch
+    import rule_compiler
+
+    rules = [
+        {"id": "FB-1", "priority": 1, "enabled": True, "text": 'If it is not the case that merchant country is not equal to "BD", hold it for the analysts as card testing, and keep checking the rest.'},
+        {"id": "FB-2", "priority": 2, "enabled": True, "text": 'If reset method is missing or null, decline it as account takeover, and don\'t check any further rules.'},
+        {"id": "FB-3", "priority": 3, "enabled": True, "text": 'If merchant country is none of "BD", and city is not equal to "Dhaka", decline it as account takeover, and don\'t check any further rules.'},
+        {"id": "FB-4", "priority": 4, "enabled": True, "text": 'If memo on the last transfer contains any of these, ignoring case: "জরুরি", "Cash", hold it for the analysts as social engineering scam, and keep checking the rest.'},
+    ]
+    for r in rules:
+        rule_compiler._TEXT_CACHE.pop(r["text"], None)
+
+    async def no_llm(_):
+        return None
+
+    with patch.object(rule_compiler, "_call_llm_compile", side_effect=no_llm):
+        cs = asyncio.run(rule_compiler.compile_ruleset({"version": "OFFLINE", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": rules}))
+
+    by_id = {r.id: r for r in cs.rules}
+    assert by_id["FB-1"].when == {"not": {"fact": "event.merchant.country", "op": "neq", "value": "BD"}}
+    assert by_id["FB-2"].when == {"fact": "event.method", "op": "is_missing", "value": None}
+    assert by_id["FB-3"].when["all"][0]["op"] == "not_in"
+    assert by_id["FB-4"].when == {"fact": "f.last_memo", "op": "contains_any", "value": ["জরুরি", "Cash"]}
+    # Fallback ASTs must NEVER be cached into _TEXT_CACHE
+    assert all(r["text"] not in rule_compiler._TEXT_CACHE for r in rules)
+
